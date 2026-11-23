@@ -13,6 +13,8 @@ public:
         bool emit = false;
         int root = -1;
         int overtone = -1;
+        int velocity = 0;
+        float attackRms = 0.0f;
     };
 
     static constexpr float defaultSensitivity = 50.0f;
@@ -27,6 +29,7 @@ public:
         fundamentalHints = fundamental;
         overtoneHints = overtones;
     }
+    void enableSustain(float fullVelocityRms = 1.0f) noexcept;
     void prepare(double sampleRate) noexcept;
     void reset() noexcept;
     Change push(float input) noexcept;
@@ -54,10 +57,14 @@ private:
     float requestedWindowMs = defaultWindowMs;
     double rate = 0.0, recentRoot = 0.0;
     float fast = 0.0f, slow = 0.0f, level = 0.0f, last = 0.0f, sum = 0.0f;
+    float attackEnergy = 0.0f;
+    float velocityReferenceRms = 1.0f;
+    int attackSamples = 0;
     float fastStep = 0.0f, slowStep = 0.0f, levelStep = 0.0f;
     int stride = 1, count = 0, size = 0, maxLag = 0, collected = 0;
     int cooldown = 0, quiet = 0, age = 0;
     int rootAge = 0;
+    bool sustain = false;
     bool capturing = false, sounding = false, retried = false;
 };
 }

@@ -36,6 +36,12 @@ void PitchDetector::updateWindow() noexcept
         window[i] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * pi * i / size));
 }
 
+void PitchDetector::enableSustain(float fullVelocityRms) noexcept
+{
+    sustain = true;
+    velocityReferenceRms = std::clamp(fullVelocityRms, 0.001f, 1.0f);
+}
+
 void PitchDetector::prepare(double sampleRate) noexcept
 {
     stride = std::max(1, static_cast<int>(std::lround(sampleRate / 10000.0)));
@@ -50,7 +56,8 @@ void PitchDetector::prepare(double sampleRate) noexcept
 
 void PitchDetector::reset() noexcept
 {
-    fast = slow = level = last = sum = 0.0f;
+    fast = slow = level = last = sum = attackEnergy = 0.0f;
+    attackSamples = 0;
     count = collected = cooldown = quiet = age = 0;
     capturing = sounding = retried = false;
     recentRoot = 0.0;
@@ -83,6 +90,8 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
     {
         updateWindow();
         collected = 0;
+        attackEnergy = 0.0f;
+        attackSamples = 0;
         capturing = true;
         retried = false;
         cooldown = static_cast<int>(rate * 0.09);
@@ -90,11 +99,16 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
 
     if (capturing)
     {
+        if (sustain && attackSamples < rate * 0.030)
+        {
+            attackEnergy += sample * sample;
+            ++attackSamples;
+        }
         frame[collected++] = sample;
         if (collected == size)
         {
             capturing = false;
-            const auto change = estimate();
+            auto change = estimate();
             if (!change.emit && !retried)
             {
                 // Give the pitched tail one more look after the noisy attack.
@@ -105,6 +119,12 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
             }
             if (change.emit)
             {
+                if (sustain)
+                {
+                    change.attackRms = std::sqrt(attackEnergy / attackSamples);
+                    const float normalized = std::clamp(change.attackRms / velocityReferenceRms, 0.0f, 1.0f);
+                    change.velocity = 1 + static_cast<int>(std::lround(126.0f * std::sqrt(normalized)));
+                }
                 sounding = true;
                 quiet = age = 0;
                 return change;
@@ -115,7 +135,7 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
     if (sounding)
     {
         quiet = level < 0.0014f ? quiet + 1 : 0;
-        if (++age >= rate * 0.45 || quiet >= rate * 0.045)
+        if ((!sustain && ++age >= rate * 0.45) || quiet >= rate * 0.045)
         {
             sounding = false;
             return {true, -1, -1};
