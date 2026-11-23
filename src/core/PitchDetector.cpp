@@ -61,6 +61,7 @@ void PitchDetector::reset() noexcept
     attackSamples = 0;
     count = collected = cooldown = quiet = age = 0;
     capturing = sounding = retried = false;
+    attackArmed = true;
     recentRoot = 0.0;
     rootAge = 0;
 }
@@ -87,7 +88,9 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
         --rootAge;
     if (cooldown > 0)
         --cooldown;
-    if (!capturing && cooldown == 0 && fast > std::max(attackFloor, slow * relativeRise))
+    if (sustain && fast <= std::max(attackFloor, slow * 1.13f))
+        attackArmed = true;
+    if (!capturing && cooldown == 0 && attackArmed && fast > std::max(attackFloor, slow * relativeRise))
     {
         updateWindow();
         collected = 0;
@@ -95,7 +98,9 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
         attackSamples = 0;
         capturing = true;
         retried = false;
-        cooldown = static_cast<int>(rate * 0.09);
+        if (sustain)
+            attackArmed = false;
+        cooldown = static_cast<int>(rate * (sustain ? 0.065 : 0.09));
     }
 
     if (capturing)

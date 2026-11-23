@@ -66,6 +66,7 @@ private:
     int cooldown = 0, quiet = 0, age = 0;
     int rootAge = 0;
     bool sustain = false;
+    bool attackArmed = true;
     bool capturing = false, sounding = false, retried = false;
 };
 }
