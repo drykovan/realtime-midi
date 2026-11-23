@@ -36,10 +36,11 @@ void PitchDetector::updateWindow() noexcept
         window[i] = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * pi * i / size));
 }
 
-void PitchDetector::enableSustain(float fullVelocityRms) noexcept
+void PitchDetector::enableSustain(float fullVelocityRms, float minVelocityRms) noexcept
 {
     sustain = true;
     velocityReferenceRms = std::clamp(fullVelocityRms, 0.001f, 1.0f);
+    velocityFloorRms = std::clamp(minVelocityRms, 0.0f, velocityReferenceRms * 0.99f);
 }
 
 void PitchDetector::prepare(double sampleRate) noexcept
@@ -122,8 +123,10 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
                 if (sustain)
                 {
                     change.attackRms = std::sqrt(attackEnergy / attackSamples);
-                    const float normalized = std::clamp(change.attackRms / velocityReferenceRms, 0.0f, 1.0f);
-                    change.velocity = 1 + static_cast<int>(std::lround(126.0f * std::sqrt(normalized)));
+                    const float scaled = std::clamp(
+                        (change.attackRms - velocityFloorRms) / (velocityReferenceRms - velocityFloorRms),
+                        0.0f, 1.0f);
+                    change.velocity = 1 + static_cast<int>(std::lround(126.0f * std::pow(scaled, 1.5f)));
                 }
                 sounding = true;
                 quiet = age = 0;

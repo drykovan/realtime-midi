@@ -29,7 +29,7 @@ public:
         fundamentalHints = fundamental;
         overtoneHints = overtones;
     }
-    void enableSustain(float fullVelocityRms = 1.0f) noexcept;
+    void enableSustain(float fullVelocityRms = 1.0f, float minVelocityRms = 0.0f) noexcept;
     void prepare(double sampleRate) noexcept;
     void reset() noexcept;
     Change push(float input) noexcept;
@@ -59,6 +59,7 @@ private:
     float fast = 0.0f, slow = 0.0f, level = 0.0f, last = 0.0f, sum = 0.0f;
     float attackEnergy = 0.0f;
     float velocityReferenceRms = 1.0f;
+    float velocityFloorRms = 0.0f;
     int attackSamples = 0;
     float fastStep = 0.0f, slowStep = 0.0f, levelStep = 0.0f;
     int stride = 1, count = 0, size = 0, maxLag = 0, collected = 0;
