@@ -3,6 +3,7 @@
 #include <CoreMIDI/CoreMIDI.h>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <thread>
 
@@ -89,9 +90,10 @@ private:
 
     void releaseHeld()
     {
-        for (std::size_t voice = 0; voice < held.size(); ++voice)
-            if (held[voice] >= 0)
-                send({static_cast<int>(voice) + 1, held[voice], false});
+        for (std::size_t channel = 0; channel < held.size(); ++channel)
+            for (std::size_t pitch = 0; pitch < held[channel].size(); ++pitch)
+                if (held[channel].test(pitch))
+                    send({static_cast<int>(channel) + 1, static_cast<int>(pitch), false});
     }
 
     void drain()
@@ -116,7 +118,7 @@ private:
         const auto first = MIDIPacketListInit(&packet);
         MIDIPacketListAdd(&packet, sizeof packet, first, 0, sizeof bytes, bytes);
         if (MIDISend(port, destination, &packet) == noErr)
-            held[static_cast<std::size_t>(event.channel - 1)] = event.on ? event.pitch : -1;
+            held[static_cast<std::size_t>(event.channel - 1)].set(static_cast<std::size_t>(event.pitch), event.on);
     }
 
     MIDIClientRef client = 0;
@@ -126,5 +128,5 @@ private:
     std::array<Edge, 64> queue{};
     std::atomic<std::size_t> read{0}, write{0};
     std::atomic<bool> running{false}, overflow{false};
-    std::array<int, 2> held{-1, -1};
+    std::array<std::bitset<128>, 16> held{};
 };

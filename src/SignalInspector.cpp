@@ -1,6 +1,7 @@
 #include "SignalInspector.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace
 {
@@ -59,85 +60,96 @@ bool SignalCapture::isTransportRunning() const noexcept
 SignalInspector::SignalInspector(SignalCapture& source) : capture(source)
 {
     for (auto* component : std::initializer_list<juce::Component*>{
-             &freeze, &spectralContrast, &live, &fit, &window, &zoom, &cursor, &windowLabel, &zoomLabel, &timeLabel, &levelLabel})
+             &spectralContrast, &zoomIn, &zoomOut, &window,
+             &cursor, &windowLabel, &timeLabel, &levelLabel})
         addAndMakeVisible(component);
     windowLabel.setText("Window", juce::dontSendNotification);
-    zoomLabel.setText("Time zoom", juce::dontSendNotification);
-    for (auto* label : {&windowLabel, &zoomLabel, &timeLabel, &levelLabel})
+    for (auto* label : {&windowLabel, &timeLabel, &levelLabel})
         label->setColour(juce::Label::textColourId, ink);
-    window.setRange(16, 8192, 1);
-    window.setSkewFactorFromMidPoint(256);
-    window.setTextBoxStyle(juce::Slider::TextBoxRight, false, 122, 24);
-    window.textFromValueFunction = [this](double n)
-    {
-        return juce::String(static_cast<int>(n)) + " smp / " + juce::String(n * 1000 / rate, 2) + " ms";
-    };
-    window.valueFromTextFunction = [this](const juce::String& text)
-    {
-        const auto value = text.getDoubleValue();
-        return text.trim().endsWithIgnoreCase("ms") && !text.contains("/")
-             ? value * rate / 1000.0 : value;
-    };
-    window.setValue(defaultWindowSamples);
-    zoom.setRange(16, rate * 8.0, 1);
-    zoom.setSkewFactorFromMidPoint(rate * .015);
-    zoom.setValue(rate * 4.0);
-    zoom.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
+    timeLabel.setFont(juce::FontOptions(13.0f));
+    levelLabel.setFont(juce::FontOptions(13.0f));
+    window.setTitle("Window size in samples or milliseconds");
+    window.setEditableText(true);
+    for (const int samples : {64, 128, 256, 512, 1024, 2048, 4096, 8192})
+        window.addItem(juce::String(samples) + " smp", samples);
+    window.onChange = [this] { applyWindowText(); };
+    updateWindowControls();
+    zoomIn.setTitle("Zoom in on time");
+    zoomOut.setTitle("Zoom out on time");
+    zoomIn.onClick = [this] { zoomBy(0.5, 0.5); };
+    zoomOut.onClick = [this] { zoomBy(2.0, 0.5); };
     cursor.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
     cursor.setTitle("History position");
     cursor.setRange(0, 1, 1);
-    freeze.onClick = [this]
-    {
-        const bool frozen = freeze.getToggleState();
-        following = !frozen;
-    };
-    live.onClick = [this]
-    {
-        freeze.setToggleState(false, juce::dontSendNotification);
-        capture.enabled.store(isShowing());
-        following = true;
-        selected = written;
-        updateWindow();
-    };
-    fit.onClick = [this] { zoom.setValue(windowSamples() * 1.15); };
     spectralContrast.onClick = [this]
     {
         detailImage = {};
         updateWindow();
     };
-    window.onValueChange = [this]
+    cursor.onValueChange = [this]
     {
-        if (written > oldest() && (freeze.getToggleState() || !capture.isTransportRunning()))
+        seekWindowEnd(static_cast<std::int64_t>(cursor.getValue()));
+    };
+    history.resize(static_cast<std::size_t>(rate) * 30);
+    updateWindow();
+    startTimerHz(30);
+}
+
+void SignalInspector::applyWindowText()
+{
+    const auto text = window.getText().trim().toLowerCase();
+    const auto* start = text.toRawUTF8();
+    char* end = nullptr;
+    auto value = std::strtod(start, &end);
+    const auto unit = juce::String::fromUTF8(end).trim();
+    if (end == start || !std::isfinite(value))
+    {
+        updateWindowControls();
+        return;
+    }
+    if (unit == "ms")
+        value *= rate / 1000.0;
+    else if (unit.isNotEmpty() && unit != "smp" && !unit.startsWith("smp /"))
+    {
+        updateWindowControls();
+        return;
+    }
+    setWindowSamples(juce::roundToInt(std::clamp(value,
+                     static_cast<double>(minWindowSamples), static_cast<double>(maxWindowSamples))));
+}
+
+void SignalInspector::updateWindowControls()
+{
+    window.setText(juce::String(windowSamples()) + " smp / "
+                       + juce::String(windowSamples() * 1000.0 / rate, 2) + " ms",
+                   juce::dontSendNotification);
+}
+
+void SignalInspector::setWindowSamples(int samples)
+{
+    if (samples != windowSamples())
+    {
+        const auto start = viewStart();
+        const auto left = std::max(oldest(), selected - windowSamples());
+        const auto available = written - left;
+        if (written > oldest() && !capture.isTransportRunning())
         {
-            const auto left = std::max(oldest(), selected - displayedWindowSamples);
-            const auto previousSpan = std::max(displayedWindowSamples, static_cast<int>(zoom.getValue()));
-            const auto start = following ? written - previousSpan
-                                         : pinnedView.value_or(selected - (previousSpan + displayedWindowSamples) / 2);
-            const auto available = written - left;
-            if (available >= window.getMinimum() && windowSamples() > available)
-                window.setValue(static_cast<double>(available), juce::dontSendNotification);
+            if (available >= minWindowSamples)
+                samples = static_cast<int>(std::min<std::int64_t>(samples, available));
+            displayedWindowSamples = samples;
             following = false;
             selected = std::min(written, left + windowSamples());
             pinnedView = std::clamp(start, selected - visibleSamples(), left);
             cursor.setValue(static_cast<double>(selected), juce::dontSendNotification);
         }
         else
+        {
+            displayedWindowSamples = samples;
             pinnedView.reset();
-
-        displayedWindowSamples = windowSamples();
+        }
         updateWindow();
-    };
-    zoom.onValueChange = [this] { pinnedView.reset(); repaint(); };
-    cursor.onValueChange = [this]
-    {
-        following = false;
-        pinnedView.reset();
-        selected = static_cast<std::int64_t>(cursor.getValue());
-        updateWindow();
-    };
-    history.resize(static_cast<std::size_t>(rate) * 30);
-    updateWindow();
-    startTimerHz(30);
+    }
+    updateWindowControls();
 }
 
 SignalInspector::~SignalInspector() { capture.enabled.store(false); }
@@ -196,10 +208,7 @@ void SignalInspector::timerCallback()
         observedStarts = starts;
         following = true;
         pinnedView.reset();
-        freeze.setToggleState(false, juce::dontSendNotification);
     }
-    if (freeze.getToggleState())
-        return;
     const int nextRate = capture.sampleRate.load();
     if (nextRate != rate)
     {
@@ -209,10 +218,8 @@ void SignalInspector::timerCallback()
         contrastSpectrogram.clear(contrastSpectrogram.getBounds());
         written = selected = 0;
         nextColumn = hop;
-        zoom.setRange(16, rate * 8.0, 1);
-        zoom.setSkewFactorFromMidPoint(rate * .015);
-        zoom.setValue(rate * 4.0);
-        window.updateText();
+        zoomSamples = rate * 4;
+        updateWindowControls();
     }
     const auto before = written;
     read.forEach([&](int index)
@@ -273,7 +280,7 @@ void SignalInspector::updateWindow()
 
 std::int64_t SignalInspector::visibleSamples() const
 {
-    return std::max(windowSamples(), static_cast<int>(zoom.getValue()));
+    return std::max(windowSamples(), zoomSamples);
 }
 
 std::int64_t SignalInspector::viewStart() const
@@ -286,7 +293,7 @@ std::int64_t SignalInspector::viewStart() const
     return selected - (span + windowSamples()) / 2;
 }
 
-juce::Rectangle<int> SignalInspector::plot() const { return {12, 72, getWidth() - 230, getHeight() - 113}; }
+juce::Rectangle<int> SignalInspector::plot() const { return {12, 40, getWidth() - 230, getHeight() - 81}; }
 
 void SignalInspector::mouseDown(const juce::MouseEvent& event)
 {
@@ -306,9 +313,21 @@ void SignalInspector::mouseDrag(const juce::MouseEvent& event)
         return;
     const auto area = plot();
     const auto x = std::clamp(event.x, area.getX(), area.getRight());
-    selected = std::clamp(viewStart() + visibleSamples() * (x - area.getX()) / area.getWidth() + dragOffset,
-                          oldest(), written);
-    following = false;
+    seekWindowEnd(viewStart() + visibleSamples() * (x - area.getX()) / area.getWidth() + dragOffset, true);
+}
+
+void SignalInspector::seekWindowEnd(std::int64_t end, bool keepViewport)
+{
+    const auto earliestEnd = std::min(written, oldest() + windowSamples());
+    const auto target = std::clamp(end, earliestEnd, written);
+    // Scale the magnet to the visible span, with a 50 ms cap at overview zoom.
+    const auto snapDistance = std::clamp<std::int64_t>(visibleSamples() / 20, 1, std::max(1, rate / 20));
+    const bool approachingEnd = end > selected || end >= written;
+    following = approachingEnd && written > oldest() && capture.isTransportRunning()
+             && written - target <= snapDistance;
+    if (following || !keepViewport)
+        pinnedView.reset();
+    selected = following ? written : target;
     cursor.setValue(static_cast<double>(selected), juce::dontSendNotification);
     updateWindow();
 }
@@ -332,13 +351,7 @@ void SignalInspector::mouseWheelMove(const juce::MouseEvent& event,
         const auto span = visibleSamples();
         const auto magnitude = std::max(1LL, std::llround(span * std::abs(delta)));
         const auto step = delta > 0.0 ? magnitude : -magnitude;
-        following = false;
-        pinnedView.reset();
-        const auto earliestEnd = std::min(written, oldest() + windowSamples());
-        selected = std::clamp(selected - static_cast<std::int64_t>(step),
-                              earliestEnd, written);
-        cursor.setValue(static_cast<double>(selected), juce::dontSendNotification);
-        updateWindow();
+        seekWindowEnd(selected - static_cast<std::int64_t>(step));
         return;
     }
     if (!event.mods.isCommandDown() || wheel.deltaY == 0.0f)
@@ -347,11 +360,16 @@ void SignalInspector::mouseWheelMove(const juce::MouseEvent& event,
         return;
     }
 
+    zoomBy(std::exp(-2.0 * wheel.deltaY),
+           (event.x - area.getX()) / static_cast<double>(area.getWidth()));
+}
+
+void SignalInspector::zoomBy(double factor, double position)
+{
     const auto previousSpan = visibleSamples();
-    const double position = (event.x - area.getX()) / static_cast<double>(area.getWidth());
     const double anchor = viewStart() + position * previousSpan;
-    const auto newSpan = previousSpan * std::exp(-2.0 * wheel.deltaY);
-    zoom.setValue(newSpan);
+    zoomSamples = juce::roundToInt(std::clamp(previousSpan * factor,
+        static_cast<double>(windowSamples()), rate * 8.0));
     if (!following)
     {
         const auto start = static_cast<std::int64_t>(std::llround(anchor - position * visibleSamples()));
@@ -364,17 +382,15 @@ void SignalInspector::mouseWheelMove(const juce::MouseEvent& event,
 
 void SignalInspector::resized()
 {
-    freeze.setBounds(12, 4, 76, 26);
-    live.setBounds(94, 4, 48, 26);
-    fit.setBounds(149, 4, 113, 26);
-    windowLabel.setBounds(275, 4, 66, 26);
-    window.setBounds(341, 4, 262, 26);
-    zoomLabel.setBounds(12, 34, 79, 26);
-    zoom.setBounds(93, 34, 170, 26);
-    timeLabel.setBounds(275, 34, 194, 26);
-    levelLabel.setBounds(470, 34, 240, 26);
-    spectralContrast.setBounds(710, 34, std::max(0, getWidth() - 722), 26);
-    cursor.setBounds(12, getHeight() - 32, getWidth() - 24, 26);
+    windowLabel.setBounds(12, 4, 55, 24);
+    window.setBounds(69, 4, 163, 24);
+    timeLabel.setBounds(241, 4, 156, 24);
+    levelLabel.setBounds(403, 4, 162, 24);
+    spectralContrast.setBounds(568, 4, 86, 24);
+    const auto area = plot();
+    zoomIn.setBounds(area.getRight() - 29, area.getY() + 6, 23, 22);
+    zoomOut.setBounds(area.getRight() - 29, area.getY() + 33, 23, 22);
+    cursor.setBounds(12, getHeight() - 31, getWidth() - 24, 25);
 }
 
 void SignalInspector::paintDetailedSpectrum(juce::Graphics& g, juce::Rectangle<int> area,
@@ -513,8 +529,8 @@ void SignalInspector::paint(juce::Graphics& g)
     g.strokePath(response, juce::PathStrokeType(1.4f));
     g.setColour(ink);
     g.setFont(12.0f);
-    g.drawText(contrast ? "dB above local floor" : "Window spectrum",
-               instant.withY(54).withHeight(18), juce::Justification::centredLeft);
+    g.drawText(contrast ? "dB above local floor" : "dBFS",
+               instant.withY(instant.getY() + 4).withHeight(16).reduced(5, 0), juce::Justification::centredRight);
     const auto dbAxis = instant.withY(instant.getBottom() + 3).withHeight(18);
     g.drawText(contrast ? "0" : "-90", dbAxis, juce::Justification::centredLeft);
     g.drawText(contrast ? "+30 dB" : "0 dBFS", dbAxis, juce::Justification::centredRight);

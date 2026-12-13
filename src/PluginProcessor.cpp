@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 
 #if JUCE_MAC && defined(REALTIME_MIDI_DEV_BUILD)
@@ -21,6 +22,11 @@ namespace
 constexpr auto attackId = "attackSensitivity";
 constexpr auto windowId = "analysisWindow";
 constexpr auto hintsId = "pitchHints";
+constexpr auto learnProfileId = "learnInstrumentProfile";
+constexpr auto sendOvertonesId = "sendOvertones";
+constexpr auto profileStateId = "InstrumentProfile";
+constexpr int midiOutputChannel = 1;
+using InstrumentProfile = realtime_midi::PitchDetector::InstrumentProfile;
 constexpr std::array<const char*, 2> hintKeys{"fundamentalHints", "overtoneHints"};
 constexpr std::array<const char*, 12> noteNames{"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
 
@@ -91,7 +97,11 @@ juce::AudioProcessorValueTreeState::ParameterLayout makeParameterLayout()
             juce::NormalisableRange<float>{Detector::minWindowMs, Detector::maxWindowMs, 1.0f},
             Detector::defaultWindowMs, juce::AudioParameterFloatAttributes().withLabel("ms")),
         std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{hintsId, 1}, "Pitch Hints", false));
+            juce::ParameterID{hintsId, 1}, "Pitch Hints", false),
+        std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{learnProfileId, 1}, "Learn Instrument Profile", true),
+        std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{sendOvertonesId, 1}, "Send Overtones", false));
     return layout;
 }
 
@@ -186,7 +196,7 @@ public:
         return new RealtimeMidiEditor(*this, parameters,
             [this](int voice) { return hints[voice].text(); },
             [this](int voice, const juce::String& list) { return hints[voice].set(list); },
-            detectedNotes, signalCapture);
+            detectedNotes, signalCapture, [this] { replaceProfile({}); });
     }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -198,6 +208,33 @@ public:
         auto snapshot = parameters.copyState();
         for (std::size_t voice = 0; voice < hints.size(); ++voice)
             snapshot.setProperty(hintKeys[voice], hints[voice].text(), nullptr);
+        InstrumentProfile saved;
+        {
+            const juce::SpinLock::ScopedLockType lock(profileLock);
+            saved = sharedProfile;
+        }
+        juce::ValueTree profileState{profileStateId};
+        for (std::size_t i = 0; i < saved.bandDb.size(); ++i)
+        {
+            const auto suffix = juce::String(static_cast<int>(i));
+            profileState.setProperty("db" + suffix, saved.bandDb[i], nullptr);
+            profileState.setProperty("samples" + suffix, saved.bandSamples[i], nullptr);
+        }
+        for (std::size_t i = 0; i < saved.tailEvidence.size(); ++i)
+            profileState.setProperty("tail" + juce::String(static_cast<int>(i)), saved.tailEvidence[i], nullptr);
+        for (std::size_t i = 0; i < saved.notes.size(); ++i)
+        {
+            const auto& shape = saved.notes[i];
+            if (shape.examples == 0)
+                continue;
+            juce::ValueTree note{"NoteShape"};
+            note.setProperty("pitch", static_cast<int>(i), nullptr);
+            note.setProperty("examples", shape.examples, nullptr);
+            for (std::size_t j = 0; j < shape.proportions.size(); ++j)
+                note.setProperty("part" + juce::String(static_cast<int>(j)), shape.proportions[j], nullptr);
+            profileState.addChild(note, -1, nullptr);
+        }
+        snapshot.addChild(profileState, -1, nullptr);
         if (auto xml = snapshot.createXml())
             copyXmlToBinary(*xml, state);
     }
@@ -206,15 +243,45 @@ public:
         if (auto xml = getXmlFromBinary(data, size); xml && xml->hasTagName(parameters.state.getType()))
         {
             auto snapshot = juce::ValueTree::fromXml(*xml);
+            InstrumentProfile restored;
+            if (auto profileState = snapshot.getChildWithName(profileStateId); profileState.isValid())
+            {
+                for (std::size_t i = 0; i < restored.bandDb.size(); ++i)
+                {
+                    const auto suffix = juce::String(static_cast<int>(i));
+                    const auto db = static_cast<float>(profileState.getProperty("db" + suffix, 0.0f));
+                    restored.bandDb[i] = std::isfinite(db) ? std::clamp(db, -20.0f, 0.0f) : 0.0f;
+                    restored.bandSamples[i] = std::clamp(static_cast<int>(profileState.getProperty("samples" + suffix, 0)), 0, 32);
+                }
+                for (std::size_t i = 0; i < restored.tailEvidence.size(); ++i)
+                    restored.tailEvidence[i] = std::clamp(static_cast<int>(
+                        profileState.getProperty("tail" + juce::String(static_cast<int>(i)), 0)), -8, 8);
+                for (const auto& note : profileState)
+                {
+                    const auto pitch = static_cast<int>(note.getProperty("pitch", -1));
+                    if (!note.hasType("NoteShape") || pitch < 0 || pitch >= static_cast<int>(restored.notes.size()))
+                        continue;
+                    auto& shape = restored.notes[pitch];
+                    shape.examples = std::clamp(static_cast<int>(note.getProperty("examples", 0)), 0, 16);
+                    for (std::size_t j = 0; j < shape.proportions.size(); ++j)
+                    {
+                        const auto value = static_cast<float>(note.getProperty("part" + juce::String(static_cast<int>(j)), 0.0f));
+                        shape.proportions[j] = std::isfinite(value) ? std::clamp(value, 0.0f, 1.0f) : 0.0f;
+                    }
+                }
+                snapshot.removeChild(profileState, nullptr);
+            }
+            replaceProfile(restored);
             for (std::size_t voice = 0; voice < hints.size(); ++voice)
                 if (!hints[voice].set(snapshot.getProperty(hintKeys[voice]).toString()))
                     hints[voice].set({});
-            // Projects saved before Pitch Hints contain no toggle parameter.
-            if (!snapshot.getChildWithProperty("id", hintsId).isValid())
+            for (const auto* id : {hintsId, learnProfileId, sendOvertonesId})
             {
+                if (snapshot.getChildWithProperty("id", id).isValid())
+                    continue;
                 juce::ValueTree toggle{"PARAM"};
-                toggle.setProperty("id", hintsId, nullptr);
-                toggle.setProperty("value", 0.0f, nullptr);
+                toggle.setProperty("id", id, nullptr);
+                toggle.setProperty("value", id == learnProfileId ? 1.0f : 0.0f, nullptr);
                 snapshot.addChild(toggle, -1, nullptr);
             }
             parameters.replaceState(snapshot);
@@ -222,6 +289,13 @@ public:
     }
 
 private:
+    void replaceProfile(const InstrumentProfile& value)
+    {
+        const juce::SpinLock::ScopedLockType lock(profileLock);
+        sharedProfile = value;
+        ++profileRevision;
+    }
+
     void updateDetectorControls()
     {
         detector.setControls(attack->load(std::memory_order_relaxed),
@@ -237,7 +311,7 @@ private:
         for (std::size_t voice = 0; voice < iacHeld.size(); ++voice)
         {
             if (iacHeld[voice] >= 0)
-                iac.enqueue(voice == 1 ? 2 : 1, iacHeld[voice], false);
+                iac.enqueue(midiOutputChannel, iacHeld[voice], false);
             iacHeld[voice] = -1;
         }
     }
@@ -272,20 +346,31 @@ private:
 #endif
         const auto blockTime = juce::Time::getMillisecondCounter();
         const auto millisecondsPerSample = 1000.0 / std::max(1.0, getSampleRate());
-        const auto send = [&](std::size_t voice, int pitch, bool on, int offset)
+        const bool sendOvertones = !bypassed && overtonesEnabled->load(std::memory_order_relaxed) > 0.5f;
+        const auto sendMidi = [&](std::size_t voice, int pitch, bool on, int offset)
         {
-            const int channel = voice == 1 ? 2 : 1;
-            output.addEvent(on ? juce::MidiMessage::noteOn(channel, pitch, juce::uint8{100})
-                               : juce::MidiMessage::noteOff(channel, pitch), offset);
-            const auto elapsed = static_cast<std::uint32_t>(offset * millisecondsPerSample);
-            detectedNotes.push({blockTime + elapsed, pitch, voice, on});
+            output.addEvent(on ? juce::MidiMessage::noteOn(midiOutputChannel, pitch, juce::uint8{100})
+                               : juce::MidiMessage::noteOff(midiOutputChannel, pitch), offset);
 #if defined(REALTIME_MIDI_ENABLE_IAC)
             if (mirror && (on || iacHeld[voice] == pitch))
             {
-                iac.enqueue(channel, pitch, on);
+                iac.enqueue(midiOutputChannel, pitch, on);
                 iacHeld[voice] = on ? pitch : -1;
             }
 #endif
+        };
+        const auto send = [&](std::size_t voice, int pitch, bool on, int offset)
+        {
+            const auto elapsed = static_cast<std::uint32_t>(offset * millisecondsPerSample);
+            detectedNotes.push({blockTime + elapsed, pitch, voice, on});
+            if (voice != 1)
+                sendMidi(voice, pitch, on, offset);
+            else
+            {
+                if (on ? sendOvertones : overtoneSent)
+                    sendMidi(voice, pitch, on, offset);
+                overtoneSent = on && sendOvertones;
+            }
         };
         const auto release = [&](int offset, std::size_t firstVoice = 0)
         {
@@ -302,10 +387,25 @@ private:
             release(0);
             pendingOff = false;
         }
+        if (held[1] >= 0 && overtoneSent != sendOvertones)
+        {
+            sendMidi(1, held[1], sendOvertones, 0);
+            overtoneSent = sendOvertones;
+        }
 
         if (!bypassed && audio.getNumChannels() > 0)
         {
             updateDetectorControls();
+            const bool learning = profileLearning->load(std::memory_order_relaxed) > 0.5f;
+            detector.setProfileLearning(learning);
+            {
+                const juce::SpinLock::ScopedTryLockType lock(profileLock);
+                if (lock.isLocked() && detectorProfileRevision != profileRevision)
+                {
+                    detector.setInstrumentProfile(sharedProfile);
+                    detectorProfileRevision = profileRevision;
+                }
+            }
             const auto* left = audio.getReadPointer(0);
             const auto* right = audio.getNumChannels() > 1 ? audio.getReadPointer(1) : left;
             for (int i = 0; i < samples; ++i)
@@ -321,6 +421,15 @@ private:
                     if (held[voice] >= 0)
                         send(voice, held[voice], true, i);
             }
+            if (detector.profileHasChanges())
+            {
+                const juce::SpinLock::ScopedTryLockType lock(profileLock);
+                if (lock.isLocked() && detectorProfileRevision == profileRevision)
+                {
+                    sharedProfile = detector.instrumentProfile();
+                    detector.acknowledgeProfileChanges();
+                }
+            }
         }
 
         midi.swapWith(output);
@@ -334,6 +443,12 @@ private:
     const std::atomic<float>* attack = parameters.getRawParameterValue(attackId);
     const std::atomic<float>* window = parameters.getRawParameterValue(windowId);
     const std::atomic<float>* hintsEnabled = parameters.getRawParameterValue(hintsId);
+    const std::atomic<float>* profileLearning = parameters.getRawParameterValue(learnProfileId);
+    const std::atomic<float>* overtonesEnabled = parameters.getRawParameterValue(sendOvertonesId);
+    bool overtoneSent = false;
+    juce::SpinLock profileLock;
+    InstrumentProfile sharedProfile;
+    std::uint64_t profileRevision = 0, detectorProfileRevision = 0;
     std::array<StoredHints, 2> hints;
     DetectedNotes detectedNotes;
     SignalCapture signalCapture;

@@ -197,12 +197,14 @@ void styleSlider(juce::Slider& slider, const juce::String& title, const juce::St
 RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
                                       juce::AudioProcessorValueTreeState& parameters,
                                       ReadHints read, WriteHints write, const DetectedNotes& notes,
-                                      SignalCapture& capture)
+                                      SignalCapture& capture, std::function<void()> resetProfile)
     : AudioProcessorEditor(processor),
       detectedNotes(notes), lastRead(notes.latest() > DetectedNotes::capacity ? notes.latest() - DetectedNotes::capacity : 0),
       attackAttachment(*parameters.getParameter("attackSensitivity"), attackSlider),
       windowAttachment(*parameters.getParameter("analysisWindow"), windowSlider),
       hintsAttachment(parameters, "pitchHints", hintsToggle),
+      learnProfileAttachment(parameters, "learnInstrumentProfile", learnProfile),
+      sendOvertonesAttachment(parameters, "sendOvertones", sendOvertones),
       readHints(std::move(read)), writeHints(std::move(write))
 {
 #if defined(REALTIME_MIDI_DEV_BUILD)
@@ -228,6 +230,15 @@ RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
     styleLabel(hintStatus, "", 13.0f, secondary);
     hintsToggle.setColour(juce::ToggleButton::textColourId, foreground);
     addAndMakeVisible(hintsToggle);
+    learnProfile.setColour(juce::ToggleButton::textColourId, foreground);
+    learnProfile.setTooltip("Update the instrument profile while playing. Turn off to lock it.");
+    resetProfileButton.setTooltip("Reset the instrument profile to its universal starting values.");
+    resetProfileButton.onClick = std::move(resetProfile);
+    addAndMakeVisible(learnProfile);
+    addAndMakeVisible(resetProfileButton);
+    sendOvertones.setColour(juce::ToggleButton::textColourId, foreground);
+    sendOvertones.setTooltip("Play detected overtones as MIDI notes.");
+    addAndMakeVisible(sendOvertones);
     for (auto* label : {&fundamentalLabel, &overtoneLabel, &hintStatus})
         addAndMakeVisible(*label);
     for (int voice = 0; voice < 2; ++voice)
@@ -282,10 +293,11 @@ RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
         {
             inspector = std::make_unique<SignalInspector>(capture);
             addChildComponent(*inspector);
+            inspect.toFront(false);
         }
         const bool open = !inspector->isVisible();
         inspector->setVisible(open);
-        inspect.setButtonText(open ? "Hide Inspector" : "Signal Inspector");
+        inspect.setButtonText(juce::String::fromUTF8(open ? "Inspector ▴" : "Inspector ▾"));
         setSize(open ? 820 : 440, statusTop + statusHeight + inspectorOffset());
     };
     startTimerHz(30);
@@ -379,16 +391,19 @@ int RealtimeMidiEditor::inspectorOffset() const
 void RealtimeMidiEditor::paint(juce::Graphics& graphics)
 {
     graphics.fillAll(background);
-    graphics.addTransform(juce::AffineTransform::translation(0, static_cast<float>(inspectorOffset())));
-    for (const auto area : {juce::Rectangle<int>(20, historyTop, getWidth() - 40, historyHeight),
-                            juce::Rectangle<int>(20, controlsTop, getWidth() - 40, controlsHeight),
-                            juce::Rectangle<int>(20, hintsTop, getWidth() - 40, hintsHeight)})
+    const auto drawPanel = [&](juce::Rectangle<int> area)
     {
         graphics.setColour(panel);
         graphics.fillRoundedRectangle(area.toFloat(), 9.0f);
         graphics.setColour(border);
         graphics.drawRoundedRectangle(area.toFloat().reduced(0.5f), 9.0f, 1.0f);
-    }
+    };
+    drawPanel({20, 8, getWidth() - 40, inspectorOffset() + 2});
+    graphics.addTransform(juce::AffineTransform::translation(0, static_cast<float>(inspectorOffset())));
+    for (const auto area : {juce::Rectangle<int>(20, historyTop, getWidth() - 40, historyHeight),
+                            juce::Rectangle<int>(20, controlsTop, getWidth() - 40, controlsHeight),
+                            juce::Rectangle<int>(20, hintsTop, getWidth() - 40, hintsHeight)})
+        drawPanel(area);
     graphics.setColour(border);
     graphics.drawHorizontalLine(statusTop, 20.0f, static_cast<float>(getWidth() - 20));
     graphics.setFont(juce::FontOptions(14.0f));
@@ -446,11 +461,14 @@ void RealtimeMidiEditor::paint(juce::Graphics& graphics)
 void RealtimeMidiEditor::resized()
 {
     const int top = inspectorOffset();
+    sendOvertones.setBounds(getWidth() - 230, top + historyTop + 6, 133, 26);
     attackLabel.setBounds(34, top + controlsTop + 2, 122, 38);
     windowLabel.setBounds(34, top + controlsTop + 41, 122, 38);
     attackSlider.setBounds(158, top + controlsTop + 2, getWidth() - 192, 38);
     windowSlider.setBounds(158, top + controlsTop + 41, getWidth() - 192, 38);
     hintsToggle.setBounds(32, top + hintsTop + 5, 140, 28);
+    learnProfile.setBounds(getWidth() - 208, top + hintsTop + 5, 105, 28);
+    resetProfileButton.setBounds(getWidth() - 96, top + hintsTop + 8, 62, 22);
     fundamentalLabel.setBounds(34, top + hintsTop + 36, 110, 26);
     overtoneLabel.setBounds(34, top + hintsTop + 70, 110, 26);
     hintFields[0].setBounds(158, top + hintsTop + 36, getWidth() - 224, 26);
@@ -459,7 +477,7 @@ void RealtimeMidiEditor::resized()
     overtonePicker.setBounds(getWidth() - 62, top + hintsTop + 70, 28, 26);
     hintStatus.setBounds(34, top + hintsTop + 99, getWidth() - 68, 26);
     buildStatus.setBounds(34, top + statusTop + 1, getWidth() - 182, statusHeight - 3);
-    inspect.setBounds(getWidth() - 143, 13, 123, 22);
+    inspect.setBounds(getWidth() - 142, 13, 110, 24);
     if (inspector != nullptr)
-        inspector->setBounds(8, 8, getWidth() - 16, 437);
+        inspector->setBounds(20, 9, getWidth() - 40, 442);
 }

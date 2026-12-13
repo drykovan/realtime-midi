@@ -19,6 +19,11 @@ double frequencyForNote(int note)
 {
     return 440.0 * std::exp2((note - 69) / 12.0);
 }
+
+int frequencyBand(double hz)
+{
+    return std::clamp(static_cast<int>(std::log2(hz / 80.0)), 0, 5);
+}
 }
 
 void PitchDetector::setControls(float sensitivityPercent, float windowMs) noexcept
@@ -68,7 +73,10 @@ void PitchDetector::reset() noexcept
     onsetLevel = onsetBackground = edgeBackground = 0.0f;
     captureRetries = 0;
     beforeAttackSize = 0;
+    attackPowerLength = 0;
+    beforeAttackPower = lastAttackPower = 0.0;
     soundingRootHz = 0.0;
+    tail = {};
     periodHistory.fill(0.0f);
     periodPosition = predictionWarmup = 0;
     predictionFast = predictionSlow = 0.0f;
@@ -145,11 +153,30 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
                          && (fast > edgeBackground * 1.8f || periodNovelty);
     const bool newAttack = (!capturing || sustain) && cooldown == 0 && attackArmed
                        && fast > std::max(attackFloor, slow * relativeRise) && (!sustain || freshPluck);
+    if (learnProfile && !newAttack && tail.harmonic > 0)
+        updateTailProfile();
     if (sustain && continuousPitch && !capturing && !newAttack)
         return trackSample(sample);
     if (newAttack)
     {
+        tail = {};
         updateWindow();
+        beforeAttackPower = 0.0;
+        attackPowerLength = classifyUpperNotes && !sustain
+                          ? std::min({size, static_cast<int>(rate * .023),
+                                      static_cast<int>(periodHistory.size()) - 1})
+                          : 0;
+        if (rootAge > 0 && attackPowerLength > 0)
+        {
+            const auto capacity = static_cast<int>(periodHistory.size());
+            const auto start = periodPosition + capacity - attackPowerLength - 1;
+            for (int i = 0; i < attackPowerLength; ++i)
+            {
+                const auto value = periodHistory[(start + i) % capacity];
+                beforeAttackPower += value * value;
+            }
+            beforeAttackPower /= attackPowerLength;
+        }
         beforeAttackSize = 0;
         if (classifyUpperNotes && sounding && soundingRootHz > 0.0)
         {
@@ -205,6 +232,17 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
         if (collected == size)
         {
             capturing = false;
+            double currentAttackPower = 0.0;
+            if (attackPowerLength > 0)
+            {
+                for (int i = 0; i < attackPowerLength; ++i)
+                    currentAttackPower += frame[i] * frame[i];
+                currentAttackPower /= attackPowerLength;
+                // A quiet fluctuation in an existing tail needs a new rise in energy.
+                if (!retried && currentAttackPower < lastAttackPower * 0.30
+                    && currentAttackPower < beforeAttackPower * 1.25)
+                    return {};
+            }
             auto change = estimate(!continuousPitch);
             if (continuousPitch)
             {
@@ -238,10 +276,33 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
             }
             if (change.emit)
             {
+                lastAttackPower = currentAttackPower;
                 if (classifyUpperNotes)
                 {
                     classifyUpperAttack(change);
                     soundingRootHz = estimatedRoot;
+                    if (learnProfile && unweightedConfidence >= 0.70f && beforeAttackSize == 0)
+                    {
+                        learnSpectralEnvelope(soundingRootHz);
+                        if (!retried && size / rate <= 0.024)
+                        {
+                            auto& shape = profile.notes[change.root];
+                            shape.examples = std::min(16, shape.examples + 1);
+                            for (std::size_t i = 0; i < shape.proportions.size(); ++i)
+                                shape.proportions[i] += (estimatedShape[i] - shape.proportions[i]) / shape.examples;
+                        }
+                        profileChanged = true;
+                    }
+                    const int upperNote = std::max(change.overtone, change.independentUpper);
+                    if (learnProfile && upperNote >= 0 && soundingRootHz > 0.0)
+                    {
+                        const auto upper = frequencyForNote(upperNote);
+                        const auto ratio = upper / soundingRootHz;
+                        const int harmonic = static_cast<int>(std::lround(ratio));
+                        if (harmonic >= 2 && harmonic < 2 + static_cast<int>(profile.tailEvidence.size())
+                            && std::abs(std::log2(ratio / harmonic)) < 0.035)
+                            tail = {soundingRootHz, upper, 0, 0, harmonic};
+                    }
                 }
                 if (sustain)
                 {
@@ -314,7 +375,9 @@ void PitchDetector::classifyUpperAttack(Change& change) noexcept
     // Require a surviving lower tone and a rise concentrated in the upper tone.
     const bool lowerContinues = lowerBefore > 1e-6 && lowerAfter >= lowerBefore * 0.35
                             && lowerAfter <= lowerBefore * 2.0;
-    const double upperRise = harmonicMatch ? 4.0 : 2.5;
+    double upperRise = harmonicMatch ? 4.0 : 2.5;
+    if (harmonicMatch && harmonic < 2 + profile.tailEvidence.size())
+        upperRise *= 1.0 - 0.025 * profile.tailEvidence[static_cast<std::size_t>(harmonic) - 2];
     if (!lowerContinues)
         return;
     if (upperAfter > std::max(upperBefore * upperRise, lowerBefore * 0.10))
@@ -329,6 +392,91 @@ void PitchDetector::classifyUpperAttack(Change& change) noexcept
     change.root = trackedNote;
     estimatedRoot = soundingRootHz;
     rememberRoot(soundingRootHz);
+}
+
+void PitchDetector::setInstrumentProfile(const InstrumentProfile& value) noexcept
+{
+    profile = value;
+    profileChanged = false;
+    tail = {};
+}
+
+void PitchDetector::setProfileLearning(bool enabled) noexcept
+{
+    learnProfile = enabled;
+    if (!enabled)
+        tail = {};
+}
+
+void PitchDetector::learnSpectralEnvelope(double root) noexcept
+{
+    if (root <= 0.0)
+        return;
+    std::array<double, 6> peaks{};
+    for (int h = 1; h <= 12 && h * root < std::min(3600.0, rate * 0.44); ++h)
+    {
+        const auto band = frequencyBand(h * root);
+        peaks[band] = std::max(peaks[band], harmonicPower(h * root));
+    }
+    const auto peak = *std::max_element(peaks.begin(), peaks.end());
+    if (peak <= 1e-8)
+        return;
+    for (std::size_t band = 0; band < peaks.size(); ++band)
+    {
+        if (peaks[band] < peak * 0.01)
+            continue;
+        auto& count = profile.bandSamples[band];
+        count = std::min(32, count + 1);
+        const auto db = static_cast<float>(10.0 * std::log10(peaks[band] / peak));
+        profile.bandDb[band] += (db - profile.bandDb[band]) / static_cast<float>(count);
+    }
+}
+
+double PitchDetector::historyPower(double hz, int length) const noexcept
+{
+    const auto capacity = static_cast<int>(periodHistory.size());
+    const auto start = periodPosition + capacity - length;
+    const double coefficient = 2.0 * std::cos(2.0 * pi * hz / rate);
+    double previous = 0.0, before = 0.0;
+    for (int i = 0; i < length; ++i)
+    {
+        const double weight = 0.5 - 0.5 * std::cos(2.0 * pi * i / length);
+        const double next = periodHistory[(start + i) % capacity] * weight + coefficient * previous - before;
+        before = previous;
+        previous = next;
+    }
+    return std::max(0.0, previous * previous + before * before - coefficient * previous * before);
+}
+
+void PitchDetector::updateTailProfile() noexcept
+{
+    const auto hop = std::max(1, static_cast<int>(rate * 0.015));
+    if (++tail.samples % hop != 0)
+        return;
+    const auto length = std::min(static_cast<int>(periodHistory.size()), static_cast<int>(rate * 0.025));
+    const auto lower = historyPower(tail.lower, length);
+    const auto upper = historyPower(tail.upper, length);
+    tail.lowerPeak = std::max(tail.lowerPeak, lower);
+    tail.upperPeak = std::max(tail.upperPeak, upper);
+    const auto lowerFraction = lower / std::max(1e-8, tail.lowerPeak);
+    const auto upperFraction = upper / std::max(1e-8, tail.upperPeak);
+    if (tail.samples >= 3 * hop && tail.lowerPeak >= 1e-6 && tail.upperPeak >= tail.lowerPeak * 0.02)
+    {
+        if (lowerFraction <= 0.12 && upperFraction >= 0.35)
+            ++tail.separateFrames;
+        else if (lowerFraction < 0.60 && lowerFraction > 0.03
+                 && upperFraction > lowerFraction * 0.67 && upperFraction < lowerFraction * 1.5)
+            ++tail.linkedFrames;
+    }
+    if (tail.separateFrames >= 2 || (tail.linkedFrames >= 4 && lowerFraction < 0.12)
+        || tail.samples >= 22 * hop)
+    {
+        auto& evidence = profile.tailEvidence[static_cast<std::size_t>(tail.harmonic - 2)];
+        const int vote = tail.separateFrames >= 2 ? 1 : (tail.linkedFrames >= 4 ? -1 : 0);
+        evidence = std::clamp(evidence + vote, -8, 8);
+        profileChanged |= vote != 0;
+        tail = {};
+    }
 }
 
 void PitchDetector::setVelocity(Change& change, float rms) const noexcept
@@ -368,7 +516,7 @@ PitchDetector::Change PitchDetector::trackSample(float sample) noexcept
     // Reuse the existing pitch buffer: no second 6 KB frame on Teensy's stack/RAM.
     std::rotate(frame.begin(), frame.begin() + trackingPosition, frame.begin() + size);
     trackingPosition = 0;
-    auto change = estimate(false);
+    auto change = estimate(false, false);
     const bool reliable = change.emit && change.confidence >= 0.55f;
     if (!reliable)
     {
@@ -456,18 +604,24 @@ PitchDetector::Harmonics PitchDetector::measureHarmonics(double root, bool count
         const auto index = static_cast<std::size_t>(h - 1);
         const double value = harmonicPower(hz);
         power[index] = value;
+        if (index < result.partials.size())
+            result.partials[index] = value;
         result.onGrid += value;
         result.between += gap[index];
+        const auto band = frequencyBand(hz);
+        const auto weight = profile.bandSamples[band] >= 3
+                          ? std::pow(10.0, std::min(3.0f, -profile.bandDb[band] * 0.2f) / 10.0)
+                          : 1.0;
+        result.normalizedOnGrid += weight * value;
+        result.normalizedBetween += weight * gap[index];
         if (h >= 2 && value > result.brightest)
         {
             result.brightest = value;
             result.overtone = midi(hz);
         }
-        gap[index + 1] = harmonicPower(hz + root * 0.5);
+        if (h < last || countSupport)
+            gap[index + 1] = harmonicPower(hz + root * 0.5);
     }
-    // Both sides must be quieter for a partial to stand out from a broad shoulder.
-    for (int index = 0; index < last; ++index)
-        result.aboveBackground += std::max(0.0, power[index] - std::max(gap[index], gap[index + 1]));
     for (int h = 2; overtoneHints.any() && h <= last; ++h)
     {
         const auto value = power[static_cast<std::size_t>(h - 1)];
@@ -493,8 +647,29 @@ PitchDetector::Harmonics PitchDetector::measureHarmonics(double root, bool count
     return result;
 }
 
-PitchDetector::Change PitchDetector::estimate(bool remember) noexcept
+std::array<float, 8> PitchDetector::noteShape(const std::array<double, 4>& partials) const noexcept
 {
+    std::array<float, 8> shape{};
+    double totalEnergy = 0.0, totalPartials = 0.0;
+    for (int i = 0; i < size; ++i)
+    {
+        const auto energy = frame[i] * frame[i];
+        shape[i * 4 / size] += energy;
+        totalEnergy += energy;
+    }
+    for (const auto energy : partials)
+        totalPartials += energy;
+    for (std::size_t i = 0; i < partials.size(); ++i)
+    {
+        shape[i] = static_cast<float>(shape[i] / std::max(totalEnergy, 1e-12));
+        shape[i + 4] = static_cast<float>(partials[i] / std::max(totalPartials, 1e-12));
+    }
+    return shape;
+}
+
+PitchDetector::Change PitchDetector::estimate(bool remember, bool attack) noexcept
+{
+    unweightedConfidence = 0.0f;
     // Keep at least half the frame for the difference calculation at each lag.
     const int searchLag = std::min(maxLag, size / 2);
     const int support = size - searchLag;
@@ -537,18 +712,35 @@ PitchDetector::Change PitchDetector::estimate(bool remember) noexcept
         const double period = lag + 0.5 * (left - right) / (left + right - 2.0 * center);
         const double root = rate / period;
         const auto harmonics = measureHarmonics(root, false);
-        if (harmonics.onGrid < 1e-8)
+        // Very low periods can fit a sparse higher harmonic series by chance.
+        if (harmonics.onGrid < 1e-8 || !harmonics.supportsRoot(root))
             continue;
         const double agreement = harmonics.onGrid / (harmonics.onGrid + harmonics.between);
         const double coverage = std::min(1.0, harmonics.onGrid / spectralEnergy);
         const auto note = midi(root);
-        const double contrast = harmonics.aboveBackground / harmonics.onGrid;
-        const double score = (1.0 - center) * agreement * coverage * (0.65 + 0.35 * contrast)
-                           * (fundamentalHints[note] ? hintBoost : 1.0);
+        const double confidence = (1.0 - center) * agreement * coverage;
+        const double normalizedAgreement = harmonics.normalizedOnGrid
+                                         / (harmonics.normalizedOnGrid + harmonics.normalizedBetween);
+        double score = (1.0 - center) * normalizedAgreement * coverage
+                     * (fundamentalHints[note] ? hintBoost : 1.0);
+        const auto& learned = profile.notes[note];
+        std::array<float, 8> shape{};
+        const bool compareShape = attack && !retried && size / rate <= 0.024;
+        if (compareShape && (learned.examples >= 3 || learnProfile))
+            shape = noteShape(harmonics.partials);
+        if (compareShape && learned.examples >= 3)
+        {
+            double distance = 0.0;
+            for (std::size_t i = 0; i < shape.size(); ++i)
+                distance += std::abs(shape[i] - learned.proportions[i]);
+            score *= 1.0 + 0.06 * std::clamp(1.0 - distance, -1.0, 1.0);
+        }
         if (agreement >= 0.68 && coverage >= 0.37 && score > bestScore * 1.015)
         {
             bestScore = score;
             bestRoot = root;
+            estimatedShape = shape;
+            unweightedConfidence = static_cast<float>(confidence);
             best = {true, midi(root), harmonics.brightest >= harmonics.onGrid * 0.12
                                           ? harmonics.overtone : -1};
         }
@@ -565,7 +757,8 @@ PitchDetector::Change PitchDetector::estimate(bool remember) noexcept
         // A weak pluck can retain a harmonic comb even if period confidence
         // dropped. Reuse a recent root only with fresh spectral evidence.
         const auto harmonics = measureHarmonics(recentRoot, true);
-        if (harmonics.supported >= 3 && harmonics.onGrid >= spectralEnergy * 0.38
+        if (harmonics.supportsRoot(recentRoot) && harmonics.supported >= 3
+            && harmonics.onGrid >= spectralEnergy * 0.38
             && harmonics.onGrid >= harmonics.between * 2.8)
         {
             best = {true, midi(recentRoot), harmonics.brightest >= harmonics.onGrid * 0.12

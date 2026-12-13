@@ -34,7 +34,7 @@ public:
     using ReadHints = std::function<juce::String(int)>;
     using WriteHints = std::function<bool(int, const juce::String&)>;
     RealtimeMidiEditor(juce::AudioProcessor&, juce::AudioProcessorValueTreeState&,
-                       ReadHints, WriteHints, const DetectedNotes&, SignalCapture&);
+                       ReadHints, WriteHints, const DetectedNotes&, SignalCapture&, std::function<void()> resetProfile);
     void paint(juce::Graphics&) override;
     void resized() override;
 
@@ -54,13 +54,18 @@ private:
     std::array<std::deque<RecentNote>, 3> recent;
     int hintRefresh = 0;
     juce::Label buildStatus;
-    juce::TextButton inspect{"Signal Inspector"};
+    juce::TextButton inspect{juce::String::fromUTF8("Inspector ▾")};
     std::unique_ptr<SignalInspector> inspector;
     juce::Label attackLabel, windowLabel;
     juce::Slider attackSlider, windowSlider;
     juce::SliderParameterAttachment attackAttachment, windowAttachment;
     juce::ToggleButton hintsToggle{"Pitch Hints"};
     juce::AudioProcessorValueTreeState::ButtonAttachment hintsAttachment;
+    juce::ToggleButton learnProfile{"Learn Profile"};
+    juce::AudioProcessorValueTreeState::ButtonAttachment learnProfileAttachment;
+    juce::ToggleButton sendOvertones{"Send Overtones"};
+    juce::AudioProcessorValueTreeState::ButtonAttachment sendOvertonesAttachment;
+    juce::TextButton resetProfileButton{"Reset"};
     juce::Label fundamentalLabel, overtoneLabel, hintStatus;
     std::array<juce::TextEditor, 2> hintFields;
     juce::DrawableButton fundamentalPicker{"Pick fundamental notes", juce::DrawableButton::ImageFitted};

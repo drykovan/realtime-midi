@@ -38,25 +38,32 @@ public:
 private:
     void timerCallback() override;
     void updateWindow();
+    void applyWindowText();
+    void updateWindowControls();
+    void setWindowSamples(int);
+    void zoomBy(double factor, double position);
+    void seekWindowEnd(std::int64_t end, bool keepViewport = false);
     void paintDetailedSpectrum(juce::Graphics&, juce::Rectangle<int>, std::int64_t start, std::int64_t span);
     void transform(std::int64_t end, int length, juce::dsp::FFT&);
     float spectrumLevel(float position, int fftSize, int length, bool contrast) const;
     float sample(std::int64_t index) const;
     std::int64_t oldest() const;
-    int windowSamples() const { return static_cast<int>(window.getValue()); }
+    int windowSamples() const { return displayedWindowSamples; }
     std::int64_t visibleSamples() const;
     std::int64_t viewStart() const;
     juce::Rectangle<int> plot() const;
 
     SignalCapture& capture;
-    juce::ToggleButton freeze{"Freeze"};
     juce::ToggleButton spectralContrast{"Contrast"};
-    juce::TextButton live{"Live"}, fit{"Zoom to window"};
-    juce::Label windowLabel, zoomLabel, timeLabel, levelLabel;
-    juce::Slider window, zoom, cursor;
+    juce::TextButton zoomIn{"+"}, zoomOut{"-"};
+    juce::Label windowLabel, timeLabel, levelLabel;
+    juce::ComboBox window;
+    juce::Slider cursor;
     int rate = 44100;
     static constexpr int defaultWindowSamples = 1024;
+    static constexpr int minWindowSamples = 16, maxWindowSamples = 8192;
     int displayedWindowSamples = defaultWindowSamples;
+    int zoomSamples = rate * 4;
     std::int64_t written = 0, selected = 0, nextColumn = 1024;
     std::vector<float> history;
     static constexpr int bins = 96, columns = 8192, hop = 1024;
