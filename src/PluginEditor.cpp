@@ -196,7 +196,8 @@ void styleSlider(juce::Slider& slider, const juce::String& title, const juce::St
 
 RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
                                       juce::AudioProcessorValueTreeState& parameters,
-                                      ReadHints read, WriteHints write, const DetectedNotes& notes)
+                                      ReadHints read, WriteHints write, const DetectedNotes& notes,
+                                      SignalCapture& capture)
     : AudioProcessorEditor(processor),
       detectedNotes(notes), lastRead(notes.latest() > DetectedNotes::capacity ? notes.latest() - DetectedNotes::capacity : 0),
       attackAttachment(*parameters.getParameter("attackSensitivity"), attackSlider),
@@ -274,9 +275,22 @@ RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
     }
     fundamentalPicker.onClick = [this] { openNotePicker(0); };
     overtonePicker.onClick = [this] { openNotePicker(1); };
+    addAndMakeVisible(inspect);
+    inspect.onClick = [this, &capture]
+    {
+        if (inspector == nullptr)
+        {
+            inspector = std::make_unique<SignalInspector>(capture);
+            addChildComponent(*inspector);
+        }
+        const bool open = !inspector->isVisible();
+        inspector->setVisible(open);
+        inspect.setButtonText(open ? "Hide Inspector" : "Signal Inspector");
+        setSize(open ? 820 : 440, statusTop + statusHeight + inspectorOffset());
+    };
     startTimerHz(30);
     setOpaque(true);
-    setSize(440, statusTop + statusHeight);
+    setSize(440, statusTop + statusHeight + inspectorOffset());
 }
 
 void RealtimeMidiEditor::openNotePicker(int voice)
@@ -339,7 +353,7 @@ void RealtimeMidiEditor::timerCallback()
             row.pop_front();
     }
     if (refresh)
-        repaint(20, historyTop, getWidth() - 40, historyHeight);
+        repaint(20, inspectorOffset() + historyTop, getWidth() - 40, historyHeight);
 
     if (++hintRefresh < 8)
         return;
@@ -357,9 +371,15 @@ void RealtimeMidiEditor::timerCallback()
         }
 }
 
+int RealtimeMidiEditor::inspectorOffset() const
+{
+    return inspector != nullptr && inspector->isVisible() ? 445 : 30;
+}
+
 void RealtimeMidiEditor::paint(juce::Graphics& graphics)
 {
     graphics.fillAll(background);
+    graphics.addTransform(juce::AffineTransform::translation(0, static_cast<float>(inspectorOffset())));
     for (const auto area : {juce::Rectangle<int>(20, historyTop, getWidth() - 40, historyHeight),
                             juce::Rectangle<int>(20, controlsTop, getWidth() - 40, controlsHeight),
                             juce::Rectangle<int>(20, hintsTop, getWidth() - 40, hintsHeight)})
@@ -390,10 +410,11 @@ void RealtimeMidiEditor::paint(juce::Graphics& graphics)
     }
     for (std::size_t voice = 0; voice < recent.size(); ++voice)
     {
-        const int y = historyTop + 35 + 31 * static_cast<int>(voice);
+        const int y = historyTop + 35 + (voice == 1 ? 31 : 0);
         graphics.setColour(secondary);
         graphics.setFont(juce::FontOptions(13.0f));
-        graphics.drawText(voice == 0 ? "Fundamental" : "Overtones",
+        if (voice < 2)
+            graphics.drawText(voice == 0 ? "Fundamental" : "Overtones",
                           34, y, 88, 24, juce::Justification::centredLeft);
         for (const auto& note : recent[voice])
         {
@@ -407,7 +428,8 @@ void RealtimeMidiEditor::paint(juce::Graphics& graphics)
                 continue;
             const auto hue = static_cast<float>((note.pitch % 12) * 7 % 12) / 12.0f;
             const auto colour = juce::Colour::fromHSV(hue, 0.45f, 0.95f, note.end ? 0.48f : 0.87f);
-            const juce::Rectangle<float> strip(start, y + 2.0f, end - start, 20.0f);
+            const juce::Rectangle<float> strip(start, y + (voice == 2 ? 14.0f : 2.0f),
+                                               end - start, voice == 1 ? 20.0f : 12.0f);
             graphics.setColour(colour);
             graphics.fillRoundedRectangle(strip, 3.0f);
             if (strip.getWidth() >= 17.0f)
@@ -423,17 +445,21 @@ void RealtimeMidiEditor::paint(juce::Graphics& graphics)
 
 void RealtimeMidiEditor::resized()
 {
-    attackLabel.setBounds(34, controlsTop + 2, 122, 38);
-    windowLabel.setBounds(34, controlsTop + 41, 122, 38);
-    attackSlider.setBounds(158, controlsTop + 2, getWidth() - 192, 38);
-    windowSlider.setBounds(158, controlsTop + 41, getWidth() - 192, 38);
-    hintsToggle.setBounds(32, hintsTop + 5, 140, 28);
-    fundamentalLabel.setBounds(34, hintsTop + 36, 110, 26);
-    overtoneLabel.setBounds(34, hintsTop + 70, 110, 26);
-    hintFields[0].setBounds(158, hintsTop + 36, getWidth() - 224, 26);
-    hintFields[1].setBounds(158, hintsTop + 70, getWidth() - 224, 26);
-    fundamentalPicker.setBounds(getWidth() - 62, hintsTop + 36, 28, 26);
-    overtonePicker.setBounds(getWidth() - 62, hintsTop + 70, 28, 26);
-    hintStatus.setBounds(34, hintsTop + 99, getWidth() - 68, 26);
-    buildStatus.setBounds(34, statusTop + 1, getWidth() - 68, statusHeight - 3);
+    const int top = inspectorOffset();
+    attackLabel.setBounds(34, top + controlsTop + 2, 122, 38);
+    windowLabel.setBounds(34, top + controlsTop + 41, 122, 38);
+    attackSlider.setBounds(158, top + controlsTop + 2, getWidth() - 192, 38);
+    windowSlider.setBounds(158, top + controlsTop + 41, getWidth() - 192, 38);
+    hintsToggle.setBounds(32, top + hintsTop + 5, 140, 28);
+    fundamentalLabel.setBounds(34, top + hintsTop + 36, 110, 26);
+    overtoneLabel.setBounds(34, top + hintsTop + 70, 110, 26);
+    hintFields[0].setBounds(158, top + hintsTop + 36, getWidth() - 224, 26);
+    hintFields[1].setBounds(158, top + hintsTop + 70, getWidth() - 224, 26);
+    fundamentalPicker.setBounds(getWidth() - 62, top + hintsTop + 36, 28, 26);
+    overtonePicker.setBounds(getWidth() - 62, top + hintsTop + 70, 28, 26);
+    hintStatus.setBounds(34, top + hintsTop + 99, getWidth() - 68, 26);
+    buildStatus.setBounds(34, top + statusTop + 1, getWidth() - 182, statusHeight - 3);
+    inspect.setBounds(getWidth() - 143, 13, 123, 22);
+    if (inspector != nullptr)
+        inspector->setBounds(8, 8, getWidth() - 16, 437);
 }

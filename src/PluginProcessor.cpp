@@ -129,8 +129,10 @@ public:
     void prepareToPlay(double sampleRate, int maxBlockSize) override
     {
         reset();
+        detector.enableUpperNoteClassification();
         updateDetectorControls();
         detector.prepare(sampleRate);
+        signalCapture.sampleRate.store(juce::roundToInt(sampleRate));
 #if defined(REALTIME_MIDI_ENABLE_IAC)
         iac.start();
 #endif
@@ -184,7 +186,7 @@ public:
         return new RealtimeMidiEditor(*this, parameters,
             [this](int voice) { return hints[voice].text(); },
             [this](int voice, const juce::String& list) { return hints[voice].set(list); },
-            detectedNotes);
+            detectedNotes, signalCapture);
     }
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -235,7 +237,7 @@ private:
         for (std::size_t voice = 0; voice < iacHeld.size(); ++voice)
         {
             if (iacHeld[voice] >= 0)
-                iac.enqueue(static_cast<int>(voice) + 1, iacHeld[voice], false);
+                iac.enqueue(voice == 1 ? 2 : 1, iacHeld[voice], false);
             iacHeld[voice] = -1;
         }
     }
@@ -248,6 +250,13 @@ private:
         {
             midi.clear();
             return;
+        }
+
+        if (!isNonRealtime() && signalCapture.enabled.load(std::memory_order_relaxed))
+        {
+            auto* playhead = getPlayHead();
+            const auto position = playhead != nullptr ? playhead->getPosition() : juce::Optional<juce::AudioPlayHead::PositionInfo>{};
+            signalCapture.push(audio, !position || position->getIsPlaying() || position->getIsRecording());
         }
 
         // Park the wrapper's initial MIDI buffer and exchange two stores
@@ -265,7 +274,7 @@ private:
         const auto millisecondsPerSample = 1000.0 / std::max(1.0, getSampleRate());
         const auto send = [&](std::size_t voice, int pitch, bool on, int offset)
         {
-            const int channel = static_cast<int>(voice) + 1;
+            const int channel = voice == 1 ? 2 : 1;
             output.addEvent(on ? juce::MidiMessage::noteOn(channel, pitch, juce::uint8{100})
                                : juce::MidiMessage::noteOff(channel, pitch), offset);
             const auto elapsed = static_cast<std::uint32_t>(offset * millisecondsPerSample);
@@ -278,9 +287,9 @@ private:
             }
 #endif
         };
-        const auto release = [&](int offset)
+        const auto release = [&](int offset, std::size_t firstVoice = 0)
         {
-            for (std::size_t voice = 0; voice < held.size(); ++voice)
+            for (std::size_t voice = firstVoice; voice < held.size(); ++voice)
             {
                 if (held[voice] >= 0)
                     send(voice, held[voice], false, offset);
@@ -305,9 +314,10 @@ private:
                 if (!change.emit)
                     continue;
 
-                release(i);
-                held = {change.root, change.overtone};
-                for (std::size_t voice = 0; voice < held.size(); ++voice)
+                const std::size_t firstVoice = change.independentUpper >= 0 && held[0] == change.root ? 1 : 0;
+                release(i, firstVoice);
+                held = {change.root, change.overtone, change.independentUpper};
+                for (std::size_t voice = firstVoice; voice < held.size(); ++voice)
                     if (held[voice] >= 0)
                         send(voice, held[voice], true, i);
             }
@@ -318,7 +328,7 @@ private:
 
 #if defined(REALTIME_MIDI_ENABLE_IAC)
     IacProbe iac;
-    std::array<int, 2> iacHeld{-1, -1};
+    std::array<int, 3> iacHeld{-1, -1, -1};
 #endif
     juce::AudioProcessorValueTreeState parameters;
     const std::atomic<float>* attack = parameters.getRawParameterValue(attackId);
@@ -326,8 +336,9 @@ private:
     const std::atomic<float>* hintsEnabled = parameters.getRawParameterValue(hintsId);
     std::array<StoredHints, 2> hints;
     DetectedNotes detectedNotes;
+    SignalCapture signalCapture;
     realtime_midi::PitchDetector detector;
-    std::array<int, 2> held{-1, -1};
+    std::array<int, 3> held{-1, -1, -1};
     bool pendingOff = false;
     juce::MidiBuffer firstOutput, nextOutput;
     bool firstBlock = true;

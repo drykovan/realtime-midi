@@ -1,6 +1,6 @@
 #pragma once
 
-#include <juce_audio_processors/juce_audio_processors.h>
+#include "SignalInspector.h"
 #include <functional>
 #include <deque>
 #include <optional>
@@ -34,7 +34,7 @@ public:
     using ReadHints = std::function<juce::String(int)>;
     using WriteHints = std::function<bool(int, const juce::String&)>;
     RealtimeMidiEditor(juce::AudioProcessor&, juce::AudioProcessorValueTreeState&,
-                       ReadHints, WriteHints, const DetectedNotes&);
+                       ReadHints, WriteHints, const DetectedNotes&, SignalCapture&);
     void paint(juce::Graphics&) override;
     void resized() override;
 
@@ -42,6 +42,7 @@ private:
     void timerCallback() override;
     void setHintError(int voice, bool invalid);
     void openNotePicker(int voice);
+    int inspectorOffset() const;
     struct RecentNote
     {
         int pitch;
@@ -50,9 +51,11 @@ private:
     };
     const DetectedNotes& detectedNotes;
     std::uint64_t lastRead;
-    std::array<std::deque<RecentNote>, 2> recent;
+    std::array<std::deque<RecentNote>, 3> recent;
     int hintRefresh = 0;
     juce::Label buildStatus;
+    juce::TextButton inspect{"Signal Inspector"};
+    std::unique_ptr<SignalInspector> inspector;
     juce::Label attackLabel, windowLabel;
     juce::Slider attackSlider, windowSlider;
     juce::SliderParameterAttachment attackAttachment, windowAttachment;

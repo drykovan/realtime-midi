@@ -39,9 +39,15 @@ void verifyParameterState()
             "Parameter state did not survive loading");
 }
 
-void verify(int channels, int rate, bool withOvertone)
+void verify(int channels, int rate, bool withOvertone, int rootNote, bool useLongWindow)
 {
     std::unique_ptr<juce::AudioProcessor> plugin(createPluginFilter());
+    if (useLongWindow)
+    {
+        auto* window = dynamic_cast<juce::RangedAudioParameter*>(plugin->getParameters()[1]);
+        require(window != nullptr, "Missing analysis window parameter");
+        window->setValueNotifyingHost(window->convertTo0to1(45.0f));
+    }
     const auto layout = channels == 1 ? juce::AudioChannelSet::mono() : juce::AudioChannelSet::stereo();
     require(plugin->setBusesLayout({{layout}, {layout}}), "Layout rejected");
     constexpr std::array blocks{63, 256, 511, 128, 997, 4096};
@@ -50,8 +56,8 @@ void verify(int channels, int rate, bool withOvertone)
 
     juce::MidiBuffer midi;
     std::array<int, 2> noteOn{0, 0}, noteOff{0, 0};
-    constexpr int pitches[]{41, 81};
-    const double root = 440.0 * std::pow(2.0, (41.0 - 69.0) / 12.0);
+    const int pitches[]{rootNote, rootNote + 40};
+    const double root = 440.0 * std::pow(2.0, (rootNote - 69.0) / 12.0);
     int position = 0;
     for (std::size_t block = 0; position < rate * 2; ++block)
     {
@@ -103,8 +109,11 @@ int main()
         verifyParameterState();
         for (int rate : {44100, 48000, 96000})
             for (int channels : {1, 2})
+            {
                 for (bool overtone : {false, true})
-                    verify(channels, rate, overtone);
+                    verify(channels, rate, overtone, 41, true);
+                verify(channels, rate, false, 57, false);
+            }
     }
     catch (const std::exception& e)
     {

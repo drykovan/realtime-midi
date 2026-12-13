@@ -48,12 +48,12 @@ if(REALTIME_MIDI_DEV_BUILD AND NOT REALTIME_MIDI_DEV_BUILD MATCHES "^[0-9][0-9][
 endif()
 configure_file(.dev/nota/DevBuild.h.in generated/DevBuild.h)
 target_include_directories(RealtimeMIDI PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_sources(RealtimeMIDI PRIVATE src/PluginProcessor.cpp src/PluginEditor.cpp)
+target_sources(RealtimeMIDI PRIVATE src/PluginProcessor.cpp src/PluginEditor.cpp src/SignalInspector.cpp)
 target_compile_definitions(RealtimeMIDI PUBLIC
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0
 )
 target_link_libraries(RealtimeMIDI
-    PRIVATE core juce::juce_audio_processors juce::juce_audio_utils
+    PRIVATE core juce::juce_audio_processors juce::juce_audio_utils juce::juce_dsp
     PUBLIC juce::juce_recommended_config_flags
 )
 
