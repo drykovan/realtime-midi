@@ -7,10 +7,22 @@ target_include_directories(core PUBLIC src/core)
 target_compile_features(core PUBLIC cxx_std_17)
 set_target_properties(core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+option(REALTIME_MIDI_BUILD_RESEARCH_TOOLS "Build offline detector benchmarks" OFF)
+if(REALTIME_MIDI_BUILD_RESEARCH_TOOLS)
+    add_executable(RealtimeMIDIBaseline training/dsp_baseline.cpp)
+    target_link_libraries(RealtimeMIDIBaseline PRIVATE core)
+endif()
+
 if(BUILD_TESTING)
     add_executable(CoreSmoke tests/CoreSmoke.cpp)
     target_link_libraries(CoreSmoke PRIVATE core)
     add_test(NAME core-scheduler COMMAND CoreSmoke)
+
+    add_executable(PitchArticulation tests/PitchArticulation.cpp)
+    target_link_libraries(PitchArticulation PRIVATE core)
+    target_compile_definitions(PitchArticulation PRIVATE
+        PITCH_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    add_test(NAME pitch-articulation COMMAND PitchArticulation)
 endif()
 
 option(REALTIME_MIDI_BUILD_VST3 "Build the JUCE VST3 adapter" ON)

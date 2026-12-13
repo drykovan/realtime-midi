@@ -76,12 +76,13 @@ void PitchDetector::reset() noexcept
     attackPowerLength = 0;
     beforeAttackPower = lastAttackPower = 0.0;
     soundingRootHz = 0.0;
+    rootRelease = upperRelease = {};
     tail = {};
     periodHistory.fill(0.0f);
     periodPosition = predictionWarmup = 0;
     predictionFast = predictionSlow = 0.0f;
     attackSamples = 0;
-    count = collected = cooldown = quiet = age = 0;
+    count = collected = cooldown = quiet = 0;
     capturing = sounding = retried = false;
     attackArmed = true;
     recentRoot = 0.0;
@@ -241,7 +242,7 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
                 // A quiet fluctuation in an existing tail needs a new rise in energy.
                 if (!retried && currentAttackPower < lastAttackPower * 0.30
                     && currentAttackPower < beforeAttackPower * 1.25)
-                    return {};
+                    return updateNoteReleases();
             }
             auto change = estimate(!continuousPitch);
             if (continuousPitch)
@@ -280,6 +281,8 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
                 if (classifyUpperNotes)
                 {
                     classifyUpperAttack(change);
+                    if (!change.emit)
+                        return change;
                     soundingRootHz = estimatedRoot;
                     if (learnProfile && unweightedConfidence >= 0.70f && beforeAttackSize == 0)
                     {
@@ -308,6 +311,13 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
                 {
                     setVelocity(change, std::sqrt(attackEnergy / attackSamples));
                 }
+                else
+                {
+                    if (change.independentUpper < 0 || !sounding)
+                        rootRelease = {estimatedRoot > 0.0 ? estimatedRoot : frequencyForNote(change.root)};
+                    upperRelease = change.independentUpper >= 0
+                                 ? ReleaseVoice{frequencyForNote(change.independentUpper)} : ReleaseVoice{};
+                }
                 sounding = true;
                 trackedNote = change.root;
                 trackedVelocity = change.velocity;
@@ -316,7 +326,7 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
                     rememberRoot(estimatedRoot);
                 trackingFilled = size;
                 trackingPosition = trackingHop = 0;
-                quiet = age = 0;
+                quiet = 0;
                 return change;
             }
             if (!capturing)
@@ -324,16 +334,7 @@ PitchDetector::Change PitchDetector::push(float input) noexcept
         }
     }
 
-    if (sounding && !sustain)
-    {
-        quiet = level < 0.0014f ? quiet + 1 : 0;
-        if ((!sustain && ++age >= rate * 0.45) || quiet >= rate * 0.045)
-        {
-            sounding = false;
-            return {true, -1, -1};
-        }
-    }
-    return {};
+    return updateNoteReleases();
 }
 
 void PitchDetector::classifyUpperAttack(Change& change) noexcept
@@ -380,7 +381,43 @@ void PitchDetector::classifyUpperAttack(Change& change) noexcept
         upperRise *= 1.0 - 0.025 * profile.tailEvidence[static_cast<std::size_t>(harmonic) - 2];
     if (!lowerContinues)
         return;
-    if (upperAfter > std::max(upperBefore * upperRise, lowerBefore * 0.10))
+    const bool attackSupportsUpper = upperAfter > std::max(upperBefore * upperRise, lowerBefore * 0.10);
+    if (harmonicMatch && upperResidual != UpperResidual::off)
+    {
+        // Use the preceding lower note as a local template. Scale its partials
+        // by the change in lower fundamental power before subtracting them.
+        const double lowerScale = lowerAfter / lowerBefore;
+        double total = 0.0, residual = 0.0;
+        int supportedPartials = 0;
+        for (int partial = 1; partial <= 3; ++partial)
+        {
+            const double hz = partial * upperHz;
+            if (hz >= rate * 0.44)
+                break;
+            const double before = partial == 1 ? upperBefore : energy(beforeAttack.data(), hz);
+            const double after = partial == 1 ? upperAfter : energy(afterAttack, hz);
+            const double excess = std::max(0.0, after - 1.5 * lowerScale * before);
+            total += after;
+            residual += excess;
+            if (excess > std::max(0.35 * after, 0.04 * lowerAfter))
+                ++supportedPartials;
+        }
+        change.harmonicCandidate = upperNote;
+        change.residualShare = static_cast<float>(residual / std::max(total, 1e-12));
+        change.attackSupportsUpper = attackSupportsUpper;
+        change.residualSupportsUpper = supportedPartials >= 2 && change.residualShare >= 0.45f;
+        if (upperResidual == UpperResidual::filter
+            && attackSupportsUpper && !change.residualSupportsUpper)
+        {
+            // The lower voice is already sounding. Reject the candidate without
+            // replacing or retriggering either held voice.
+            change.emit = false;
+            estimatedRoot = soundingRootHz;
+            rememberRoot(soundingRootHz);
+            return;
+        }
+    }
+    if (attackSupportsUpper)
     {
         change.independentUpper = upperNote;
         change.overtone = -1;
@@ -446,6 +483,50 @@ double PitchDetector::historyPower(double hz, int length) const noexcept
         previous = next;
     }
     return std::max(0.0, previous * previous + before * before - coefficient * previous * before);
+}
+
+bool PitchDetector::voiceEnded(ReleaseVoice& voice, double overlappingUpper) noexcept
+{
+    if (voice.frequency <= 0.0)
+        return false;
+    if (++voice.samples < static_cast<int>(rate * 5.0))
+    {
+        const auto hop = std::max(1, static_cast<int>(rate * 0.005));
+        if (voice.samples % hop != 0)
+            return false;
+        const auto length = std::clamp(static_cast<int>(rate * 0.025), 2,
+                                       static_cast<int>(periodHistory.size()));
+        double energy = 0.0;
+        for (int harmonic = 1; harmonic <= 3 && harmonic * voice.frequency < rate * 0.44; ++harmonic)
+        {
+            const auto hz = harmonic * voice.frequency;
+            // An independently sounding upper note cannot sustain the lower MIDI note.
+            if (harmonic > 1 && overlappingUpper > 0.0 && std::abs(hz / overlappingUpper - 1.0) < 0.03)
+                continue;
+            energy += historyPower(hz, length);
+        }
+        energy *= 16.0 / (length * length);
+        voice.peakPower = std::max(voice.peakPower, energy);
+        voice.quietSamples = energy < std::max(1e-6, voice.peakPower * 0.05)
+                           ? voice.quietSamples + hop : 0;
+        if (voice.quietSamples < static_cast<int>(rate * 0.040))
+            return false;
+    }
+    voice = {};
+    return true;
+}
+
+PitchDetector::Change PitchDetector::updateNoteReleases() noexcept
+{
+    if (sustain)
+        return {};
+    Change change;
+    change.releaseRoot = voiceEnded(rootRelease, upperRelease.frequency);
+    change.releaseUpper = voiceEnded(upperRelease);
+    change.emit = change.releaseRoot || change.releaseUpper;
+    if (change.releaseRoot)
+        sounding = false;
+    return change;
 }
 
 void PitchDetector::updateTailProfile() noexcept

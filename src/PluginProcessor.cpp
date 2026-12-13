@@ -414,6 +414,17 @@ private:
                 if (!change.emit)
                     continue;
 
+                if (change.releaseRoot || change.releaseUpper)
+                {
+                    for (std::size_t voice = 0; voice < held.size(); ++voice)
+                    {
+                        if (held[voice] < 0 || !(voice == 2 ? change.releaseUpper : change.releaseRoot))
+                            continue;
+                        send(voice, held[voice], false, i);
+                        held[voice] = -1;
+                    }
+                    continue;
+                }
                 const std::size_t firstVoice = change.independentUpper >= 0 && held[0] == change.root ? 1 : 0;
                 release(i, firstVoice);
                 held = {change.root, change.overtone, change.independentUpper};

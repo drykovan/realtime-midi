@@ -1,3 +1,8 @@
 /build*/
 /packages/
 /.idea/
+
+/training-data/
+/training-runs/
+.venv/
+__pycache__/

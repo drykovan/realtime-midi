@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "dataset": "procedural-v1",
+  "seed": 31415,
+  "examples": {"train": 96, "validation": 16, "test": 16},
+  "notes_per_example": 12,
+  "renderer": {"backend": "procedural", "block_size": 512},
+  "features": {"window": 2048, "fft": 2048, "hop": 176},
+  "model": {"width": 64},
+  "training": {"epochs": 12, "batch_size": 8, "learning_rate": 0.003, "workers": 0},
+  "decoder": {"onset": 0.55, "activity_on": 0.55, "activity_off": 0.35, "offset": 0.65}
+}

@@ -21,6 +21,8 @@ public:
         std::array<NoteShape, 128> notes{};
     };
 
+    enum class UpperResidual { off, measure, filter };
+
     struct Change
     {
         bool emit = false;
@@ -30,6 +32,12 @@ public:
         float attackRms = 0.0f;
         float confidence = 0.0f;
         int independentUpper = -1;
+        bool releaseRoot = false;
+        bool releaseUpper = false;
+        int harmonicCandidate = -1;
+        float residualShare = 0.0f;
+        bool attackSupportsUpper = false;
+        bool residualSupportsUpper = false;
     };
 
     static constexpr float defaultSensitivity = 50.0f;
@@ -48,6 +56,7 @@ public:
     // Sustain mode can follow legato pitch changes without requiring a new pluck.
     void enableContinuousPitchTracking(bool enabled = true) noexcept { continuousPitch = enabled; }
     void enableUpperNoteClassification() noexcept { classifyUpperNotes = true; }
+    void setUpperResidual(UpperResidual mode) noexcept { upperResidual = mode; }
     const InstrumentProfile& instrumentProfile() const noexcept { return profile; }
     bool profileHasChanges() const noexcept { return profileChanged; }
     void acknowledgeProfileChanges() noexcept { profileChanged = false; }
@@ -84,6 +93,13 @@ private:
     void learnSpectralEnvelope(double root) noexcept;
     void updateTailProfile() noexcept;
     double historyPower(double hz, int length) const noexcept;
+    struct ReleaseVoice
+    {
+        double frequency = 0.0, peakPower = 0.0;
+        int samples = 0, quietSamples = 0;
+    };
+    bool voiceEnded(ReleaseVoice&, double overlappingUpper = 0.0) noexcept;
+    Change updateNoteReleases() noexcept;
 
     std::array<float, 1536> frame{};
     std::array<float, 1536> tapered{};
@@ -104,7 +120,9 @@ private:
     int attackPowerLength = 0;
     double beforeAttackPower = 0.0, lastAttackPower = 0.0;
     double soundingRootHz = 0.0;
+    ReleaseVoice rootRelease, upperRelease;
     bool classifyUpperNotes = false;
+    UpperResidual upperResidual = UpperResidual::off;
     InstrumentProfile profile;
     bool profileChanged = false;
     std::array<float, 8> estimatedShape{};
@@ -123,7 +141,7 @@ private:
     int attackSamples = 0;
     float fastStep = 0.0f, slowStep = 0.0f, levelStep = 0.0f;
     int stride = 1, count = 0, size = 0, maxLag = 0, collected = 0;
-    int cooldown = 0, quiet = 0, age = 0;
+    int cooldown = 0, quiet = 0;
     int rootAge = 0;
     bool sustain = false;
     bool attackArmed = true;

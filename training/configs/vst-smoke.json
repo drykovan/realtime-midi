@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "dataset": "vst3-smoke-v1",
+  "seed": 37291,
+  "examples": {"train": 3, "validation": 1, "test": 1},
+  "notes_per_example": 8,
+  "renderer": {"backend": "vst3", "block_size": 512}
+}

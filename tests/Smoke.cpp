@@ -68,6 +68,51 @@ void verifyParameterState()
 
 enum class OvertoneOutput { off, on, turnOffDuringNote };
 
+void verifyDecayRelease(double rootEnd, bool withUpper)
+{
+    constexpr int rate = 44100, blockSize = 128;
+    constexpr double start = 0.05, upperStart = 0.18, upperEnd = 0.35;
+    const std::unique_ptr<juce::AudioProcessor> plugin(createPluginFilter());
+    plugin->prepareToPlay(rate, blockSize);
+    plugin->setNonRealtime(true);
+    juce::AudioBuffer<float> audio(2, blockSize);
+    juce::MidiBuffer midi;
+    std::array<double, 2> on{-1.0, -1.0}, off{-1.0, -1.0};
+    for (int position = 0; position < (rootEnd + 0.2) * rate; position += blockSize)
+    {
+        for (int i = 0; i < blockSize; ++i)
+        {
+            const double time = double(position + i) / rate;
+            const double phase = 2.0 * 3.14159265358979323846 * 220.0 * time;
+            const auto lower = time >= start && time < rootEnd ? 0.10 * std::sin(phase) : 0.0;
+            const auto upper = withUpper && time >= upperStart && time < upperEnd
+                             ? 0.13 * std::sin(2.0 * phase) : 0.0;
+            for (int channel = 0; channel < 2; ++channel)
+                audio.setSample(channel, i, static_cast<float>(lower + upper));
+        }
+        plugin->processBlock(audio, midi);
+        for (const auto event : midi)
+        {
+            const auto message = event.getMessage();
+            const int pitch = message.getNoteNumber();
+            require(message.getChannel() == 1 && (pitch == 57 || (withUpper && pitch == 69)),
+                    "Unexpected pitch in note release test");
+            const int voice = pitch == 57 ? 0 : 1;
+            auto& time = message.isNoteOn() ? on[voice] : off[voice];
+            require(time < 0, "Held note repeated");
+            time = double(position + event.samplePosition) / rate;
+        }
+    }
+    require(on[0] >= start, "Root note did not start");
+    if (rootEnd > start + 5.0)
+        require(std::abs(off[0] - on[0] - 5.0) < 0.001, "Watchdog did not release a held note at five seconds");
+    else
+        require(off[0] >= rootEnd + 0.035 && off[0] <= rootEnd + 0.075, "Root did not release after decay");
+    if (withUpper)
+        require(on[1] >= upperStart && off[1] >= upperEnd + 0.035 && off[1] <= upperEnd + 0.075
+                && off[1] < off[0], "Independent upper note did not release while the root continued");
+}
+
 void verify(int channels, int rate, bool withOvertone, int rootNote, bool useLongWindow,
             OvertoneOutput overtoneOutput = OvertoneOutput::off)
 {
@@ -160,6 +205,10 @@ int main()
                 verify(channels, rate, false, 57, false);
             }
         verify(1, 44100, true, 41, true, OvertoneOutput::turnOffDuringNote);
+        verifyDecayRelease(0.20, false);
+        verifyDecayRelease(2.05, false);
+        verifyDecayRelease(6.05, false);
+        verifyDecayRelease(0.80, true);
     }
     catch (const std::exception& e)
     {
