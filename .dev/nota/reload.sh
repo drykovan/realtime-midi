@@ -28,6 +28,10 @@ build() (
     "$cmake_bin" -S . -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
         -DREALTIME_MIDI_ENABLE_IAC=ON "-DREALTIME_MIDI_DEV_BUILD=$stamp"
     "$cmake_bin" --build "$build_dir" --config Release --target RealtimeMIDI_VST3 --parallel 8
+    local product="$build_dir/RealtimeMIDI_artefacts/Release/VST3/$bundle"
+    # JUCE writes moduleinfo.json after its signing step.
+    /usr/bin/codesign --force --sign - "$product"
+    /usr/bin/codesign --verify --strict "$product"
     printf '%s\n' "$stamp" > "$ready"
 )
 

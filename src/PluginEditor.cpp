@@ -202,9 +202,12 @@ RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
       detectedNotes(notes), lastRead(notes.latest() > DetectedNotes::capacity ? notes.latest() - DetectedNotes::capacity : 0),
       attackAttachment(*parameters.getParameter("attackSensitivity"), attackSlider),
       windowAttachment(*parameters.getParameter("analysisWindow"), windowSlider),
+      mlGainAttachment(*parameters.getParameter("mlInputGain"), mlGainSlider),
+      mlAttackAttachment(*parameters.getParameter("mlAttackThreshold"), mlAttackSlider),
       hintsAttachment(parameters, "pitchHints", hintsToggle),
       learnProfileAttachment(parameters, "learnInstrumentProfile", learnProfile),
       sendOvertonesAttachment(parameters, "sendOvertones", sendOvertones),
+      mlAutoLevelAttachment(parameters, "mlAutoLevel", mlAutoLevel),
       readHints(std::move(read)), writeHints(std::move(write))
 {
 #if defined(REALTIME_MIDI_DEV_BUILD)
@@ -215,6 +218,29 @@ RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
     styleLabel(buildStatus, juce::String(JucePlugin_VersionString) + " / " + build, 12.0f, secondary);
     buildStatus.setTitle("Plugin version and build");
     addAndMakeVisible(buildStatus);
+
+    styleLabel(engineLabel, "Engine", 14.0f, secondary);
+    styleLabel(mlGainLabel, "ML Input Gain", 14.0f, secondary);
+    styleLabel(mlAttackLabel, "ML Attack Threshold", 14.0f, secondary);
+    styleSlider(mlGainSlider, mlGainLabel.getText(), " dB");
+    styleSlider(mlAttackSlider, mlAttackLabel.getText(), " %");
+    mlGainSlider.setTooltip("Adjust the level sent to the detector.");
+    mlAttackSlider.setTooltip("Lower the threshold to admit quieter or less confident attacks.");
+    engineSelector.setTitle("Detection Engine");
+    engineSelector.setTooltip("ML uses a 1024-sample pitch-shared model at 44.1 kHz.");
+    engineSelector.addItem("ML", 1);
+    engineSelector.addItem("Classic", 2);
+    engineSelector.setColour(juce::ComboBox::backgroundColourId, background);
+    engineSelector.setColour(juce::ComboBox::textColourId, foreground);
+    engineSelector.setColour(juce::ComboBox::outlineColourId, border);
+    addAndMakeVisible(engineLabel);
+    addAndMakeVisible(engineSelector);
+    addChildComponent(mlGainLabel);
+    addChildComponent(mlAttackLabel);
+    addChildComponent(mlGainSlider);
+    addChildComponent(mlAttackSlider);
+    engineAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(
+        parameters, "detectionEngine", engineSelector);
 
     styleLabel(attackLabel, "Attack Sensitivity", 14.0f, secondary);
     styleLabel(windowLabel, "Analysis Window", 14.0f, secondary);
@@ -239,6 +265,9 @@ RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
     sendOvertones.setColour(juce::ToggleButton::textColourId, foreground);
     sendOvertones.setTooltip("Play detected overtones as MIDI notes.");
     addAndMakeVisible(sendOvertones);
+    mlAutoLevel.setColour(juce::ToggleButton::textColourId, foreground);
+    mlAutoLevel.setTooltip("Adapt detector gain within ±12 dB based on recent input peaks.");
+    addAndMakeVisible(mlAutoLevel);
     for (auto* label : {&fundamentalLabel, &overtoneLabel, &hintStatus})
         addAndMakeVisible(*label);
     for (int voice = 0; voice < 2; ++voice)
@@ -300,9 +329,28 @@ RealtimeMidiEditor::RealtimeMidiEditor(juce::AudioProcessor& processor,
         inspect.setButtonText(juce::String::fromUTF8(open ? "Inspector ▴" : "Inspector ▾"));
         setSize(open ? 820 : 440, statusTop + statusHeight + inspectorOffset());
     };
+    engineSelector.onChange = [this] { updateEngineControls(); };
+    updateEngineControls();
     startTimerHz(30);
     setOpaque(true);
     setSize(440, statusTop + statusHeight + inspectorOffset());
+}
+
+void RealtimeMidiEditor::updateEngineControls()
+{
+    const bool classic = engineSelector.getSelectedId() == 2;
+    mlAutoLevel.setVisible(!classic);
+    for (auto* control : std::initializer_list<juce::Component*>{
+             &mlGainLabel, &mlAttackLabel, &mlGainSlider, &mlAttackSlider})
+        control->setVisible(!classic);
+    for (auto* control : std::initializer_list<juce::Component*>{
+             &attackLabel, &windowLabel, &attackSlider, &windowSlider, &sendOvertones})
+        control->setVisible(classic);
+    for (auto* control : std::initializer_list<juce::Component*>{
+             &hintsToggle, &learnProfile, &resetProfileButton, &fundamentalLabel, &overtoneLabel,
+             &hintStatus, &hintFields[0], &hintFields[1], &fundamentalPicker, &overtonePicker})
+        control->setEnabled(classic);
+    repaint();
 }
 
 void RealtimeMidiEditor::openNotePicker(int voice)
@@ -429,7 +477,8 @@ void RealtimeMidiEditor::paint(juce::Graphics& graphics)
         graphics.setColour(secondary);
         graphics.setFont(juce::FontOptions(13.0f));
         if (voice < 2)
-            graphics.drawText(voice == 0 ? "Fundamental" : "Overtones",
+            graphics.drawText(voice == 0 ? (engineSelector.getSelectedId() == 2 ? "Fundamental" : "ML Notes")
+                                          : engineSelector.getSelectedId() == 2 ? "Overtones" : "",
                           34, y, 88, 24, juce::Justification::centredLeft);
         for (const auto& note : recent[voice])
         {
@@ -462,6 +511,7 @@ void RealtimeMidiEditor::resized()
 {
     const int top = inspectorOffset();
     sendOvertones.setBounds(getWidth() - 230, top + historyTop + 6, 133, 26);
+    mlAutoLevel.setBounds(getWidth() - 230, top + historyTop + 6, 133, 26);
     attackLabel.setBounds(34, top + controlsTop + 2, 122, 38);
     windowLabel.setBounds(34, top + controlsTop + 41, 122, 38);
     attackSlider.setBounds(158, top + controlsTop + 2, getWidth() - 192, 38);
@@ -476,7 +526,13 @@ void RealtimeMidiEditor::resized()
     fundamentalPicker.setBounds(getWidth() - 62, top + hintsTop + 36, 28, 26);
     overtonePicker.setBounds(getWidth() - 62, top + hintsTop + 70, 28, 26);
     hintStatus.setBounds(34, top + hintsTop + 99, getWidth() - 68, 26);
-    buildStatus.setBounds(34, top + statusTop + 1, getWidth() - 182, statusHeight - 3);
+    buildStatus.setBounds(34, top + statusTop + 1, getWidth() - 210, statusHeight - 3);
+    engineLabel.setBounds(getWidth() - 171, top + statusTop + 1, 53, statusHeight - 3);
+    engineSelector.setBounds(getWidth() - 117, top + statusTop + 4, 83, statusHeight - 7);
+    mlGainLabel.setBounds(34, top + controlsTop + 2, 144, 38);
+    mlAttackLabel.setBounds(34, top + controlsTop + 41, 144, 38);
+    mlGainSlider.setBounds(180, top + controlsTop + 2, getWidth() - 214, 38);
+    mlAttackSlider.setBounds(180, top + controlsTop + 41, getWidth() - 214, 38);
     inspect.setBounds(getWidth() - 142, 13, 110, 24);
     if (inspector != nullptr)
         inspector->setBounds(20, 9, getWidth() - 40, 442);

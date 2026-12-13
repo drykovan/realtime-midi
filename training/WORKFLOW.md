@@ -1,24 +1,44 @@
 # Audio-to-MIDI research workflow
 
+## Embedded ML checkpoint
+
+The VST3 embeds the acoustic-guitar pairs checkpoint from
+`realtime-midi-ml/runs/acoustic-guitar-quality-v1/acoustic_pairs`. Use the
+fixed gates from the live evaluation rather than the synthetic-only
+calibration when regenerating the header.
+
+```sh
+python training/export_pitch_shared.py \
+  ../realtime-midi-ml/runs/acoustic-guitar-quality-v1/acoustic_pairs/best.pt \
+  src/PitchSharedWeights.h --onset 0.45 --activity 0.60
+```
+
+The header records the checkpoint and dataset hashes. The analysis
+window and hop are 1,024 and 256 samples at 44.1 kHz. ML emits up to two
+independent notes on MIDI channel 1. Auto Level and +6 dB input gain
+start enabled for a new instance. Saved host parameters, including an
+older attack threshold, take precedence on recall.
+[Training comparison](https://github.com/drykovan/realtime-midi-ml/blob/main/reports/acoustic-guitar-quality/v1/comparison.json)
+
 ## Repository and Nota audit
 
 The existing VST3 uses the JUCE adapter in `src/PluginProcessor.cpp` and a
 standalone C++ core in `src/core`. `PitchDetector` detects transients through
 fast/slow envelopes, tests periodicity against harmonic-grid energy and can
 retry or use a recent spectrally supported root. It reports a root and a
-dominant overtone. The adapter sends them on channels 1 and 2 respectively.
+dominant overtone. The adapter sends both on channel 1 when Send Overtones
+is enabled for Classic.
 `tests/CoreSmoke.cpp` covers the core, including a noisy pluck, while
 `tests/Smoke.cpp` covers the JUCE adapter. Existing CI builds the plugin. The new
 offline benchmark links the same core directly.
 
-The saved Nota project was found in `~/Documents/Nota Projects/realtime-midi-test.nota`.
+The original routing audit used `~/Documents/Nota Projects/realtime-midi-test.nota`.
 Its first three audio tracks each contain Realtime MIDI followed by Analytiks.
 The first has the explicit name Mouth Harp. The next two have no saved explicit
 name. Saved audio inputs select hardware and live monitoring was off in the
-snapshot inspected. Fundamental Synth receives IAC channel 1, Overtone Synth
-receives channel 2. The extra instrument track is outside this routing. For a
-listening comparison, play one existing audio track at a time, leave both
-receiving tracks armed and keep the corresponding Realtime MIDI insert active.
+snapshot inspected. That historical snapshot used separate IAC channels.
+For the current plugin, route MIDI channel 1 to a receiving instrument
+track and solo one source performance at a time.
 
 The existing `.dev/nota/reload.sh build` and `deploy` steps build the same
 IAC-enabled VST3, install it under the user's VST3 directory and launch Nota.
@@ -168,5 +188,21 @@ token URL locally. Training runs as a separate CLI process. [Jupyter authenticat
   weights are CC BY-NC 4.0 with additional model terms. Keep any derivative
   labels separate pending review. Spotify Basic Pitch offers a published CLI
   and is a comparison candidate. Confirm the precise weights and their terms
-  before using teacher outputs in training. Neither teacher was run here.
+  before using teacher outputs in training. The research project keeps
+  NeuralNote draft labels local for live adaptation and evaluation.
   [NeuralNote](https://github.com/DamRsn/NeuralNote) · [MuScriptor terms](https://huggingface.co/MuScriptor/muscriptor-large) · [Basic Pitch](https://github.com/spotify/basic-pitch)
+
+## Native ML replay
+
+Enable `REALTIME_MIDI_BUILD_RESEARCH_TOOLS` with JUCE available and build
+`RealtimeMIDIMlReplay`. The executable reads mono 44.1 kHz little-endian
+float32 PCM on standard input and emits tab-separated sample index, pitch,
+and 1 for Note On or 0 for Note Off. Pass the attack and activity thresholds
+as the two positional arguments. Replay uses causal Auto Level.
+
+The target defaults to the current source weights. To check a candidate,
+export a header with `export_pitch_shared.py` and set
+`REALTIME_MIDI_REPLAY_WEIGHTS` to that header in a separate build directory.
+The native source and the selected header are copied into that build.
+The ML repository's `probe_native_replay.py` compares the emitted Note On
+events with Python on the same recorded inputs.

@@ -38,6 +38,19 @@ FetchContent_Declare(JUCE
 )
 FetchContent_MakeAvailable(JUCE)
 
+if(REALTIME_MIDI_BUILD_RESEARCH_TOOLS)
+    set(REALTIME_MIDI_REPLAY_WEIGHTS "${CMAKE_CURRENT_SOURCE_DIR}/src/PitchSharedWeights.h"
+        CACHE FILEPATH "Weights header for the offline native ML replay")
+    configure_file(src/MlPitchDetector.cpp ml-replay/MlPitchDetector.cpp COPYONLY)
+    configure_file("${REALTIME_MIDI_REPLAY_WEIGHTS}" ml-replay/PitchSharedWeights.h COPYONLY)
+    add_executable(RealtimeMIDIMlReplay training/ml_replay.cpp
+        "${CMAKE_CURRENT_BINARY_DIR}/ml-replay/MlPitchDetector.cpp")
+    target_compile_features(RealtimeMIDIMlReplay PRIVATE cxx_std_17)
+    target_include_directories(RealtimeMIDIMlReplay PRIVATE src)
+    target_compile_definitions(RealtimeMIDIMlReplay PRIVATE JUCE_USE_CURL=0)
+    target_link_libraries(RealtimeMIDIMlReplay PRIVATE juce::juce_dsp)
+endif()
+
 option(REALTIME_MIDI_ENABLE_IAC "Mirror detected notes to macOS IAC Driver Bus 1" OFF)
 
 juce_add_plugin(RealtimeMIDI
@@ -60,7 +73,7 @@ if(REALTIME_MIDI_DEV_BUILD AND NOT REALTIME_MIDI_DEV_BUILD MATCHES "^[0-9][0-9][
 endif()
 configure_file(.dev/nota/DevBuild.h.in generated/DevBuild.h)
 target_include_directories(RealtimeMIDI PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
-target_sources(RealtimeMIDI PRIVATE src/PluginProcessor.cpp src/PluginEditor.cpp src/SignalInspector.cpp)
+target_sources(RealtimeMIDI PRIVATE src/PluginProcessor.cpp src/PluginEditor.cpp src/SignalInspector.cpp src/MlPitchDetector.cpp)
 target_compile_definitions(RealtimeMIDI PUBLIC
     JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0
 )

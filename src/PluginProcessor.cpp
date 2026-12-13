@@ -1,4 +1,6 @@
 #include "PitchDetector.h"
+#include "MlPitchDetector.h"
+#include "PitchSharedWeights.h"
 #include "PluginEditor.h"
 #include "DevBuild.h"
 
@@ -24,6 +26,10 @@ constexpr auto windowId = "analysisWindow";
 constexpr auto hintsId = "pitchHints";
 constexpr auto learnProfileId = "learnInstrumentProfile";
 constexpr auto sendOvertonesId = "sendOvertones";
+constexpr auto engineId = "detectionEngine";
+constexpr auto mlGainId = "mlInputGain";
+constexpr auto mlAttackId = "mlAttackThreshold";
+constexpr auto mlAutoLevelId = "mlAutoLevel";
 constexpr auto profileStateId = "InstrumentProfile";
 constexpr int midiOutputChannel = 1;
 using InstrumentProfile = realtime_midi::PitchDetector::InstrumentProfile;
@@ -101,7 +107,17 @@ juce::AudioProcessorValueTreeState::ParameterLayout makeParameterLayout()
         std::make_unique<juce::AudioParameterBool>(
             juce::ParameterID{learnProfileId, 1}, "Learn Instrument Profile", true),
         std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{sendOvertonesId, 1}, "Send Overtones", false));
+            juce::ParameterID{sendOvertonesId, 1}, "Send Overtones", false),
+        std::make_unique<juce::AudioParameterChoice>(
+            juce::ParameterID{engineId, 1}, "Detection Engine", juce::StringArray{"ML", "Classic"}, 0),
+        std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{mlGainId, 1}, "ML Input Gain", juce::NormalisableRange<float>{-12.0f, 18.0f, 1.0f},
+            6.0f, juce::AudioParameterFloatAttributes().withLabel("dB")),
+        std::make_unique<juce::AudioParameterFloat>(
+            juce::ParameterID{mlAttackId, 1}, "ML Attack Threshold", juce::NormalisableRange<float>{30.0f, 85.0f, 1.0f},
+            100.0f * realtime_midi::ml_weights::onset, juce::AudioParameterFloatAttributes().withLabel("%")),
+        std::make_unique<juce::AudioParameterBool>(
+            juce::ParameterID{mlAutoLevelId, 1}, "ML Auto Level", true));
     return layout;
 }
 
@@ -142,13 +158,15 @@ public:
         detector.enableUpperNoteClassification();
         updateDetectorControls();
         detector.prepare(sampleRate);
+        mlDetector.prepare(sampleRate);
         signalCapture.sampleRate.store(juce::roundToInt(sampleRate));
 #if defined(REALTIME_MIDI_ENABLE_IAC)
         iac.start();
 #endif
         // Even with a release and retrigger, this leaves ample space for
         // four MIDI edges per minimum analysis window and transport cleanup.
-        const auto minimumWindow = sampleRate * realtime_midi::PitchDetector::minWindowMs / 1000.0;
+        const auto minimumWindow = sampleRate * realtime_midi::MlPitchDetector::hopSize
+                                 / realtime_midi::MlPitchDetector::modelRate;
         const auto bytes = 64 * (2 + static_cast<std::size_t>(maxBlockSize / minimumWindow));
         firstOutput.ensureSize(std::max<std::size_t>(2048, bytes));
         nextOutput.ensureSize(std::max<std::size_t>(2048, bytes));
@@ -169,6 +187,7 @@ public:
     void reset() override
     {
         detector.reset();
+        mlDetector.reset();
         pendingOff = true;
 #if defined(REALTIME_MIDI_ENABLE_IAC)
         releaseIac();
@@ -275,13 +294,14 @@ public:
             for (std::size_t voice = 0; voice < hints.size(); ++voice)
                 if (!hints[voice].set(snapshot.getProperty(hintKeys[voice]).toString()))
                     hints[voice].set({});
-            for (const auto* id : {hintsId, learnProfileId, sendOvertonesId})
+            for (const auto* id : {hintsId, learnProfileId, sendOvertonesId, engineId, mlGainId, mlAttackId, mlAutoLevelId})
             {
                 if (snapshot.getChildWithProperty("id", id).isValid())
                     continue;
                 juce::ValueTree toggle{"PARAM"};
                 toggle.setProperty("id", id, nullptr);
-                toggle.setProperty("value", id == learnProfileId ? 1.0f : 0.0f, nullptr);
+                const auto* parameter = parameters.getParameter(id);
+                toggle.setProperty("value", parameter->convertFrom0to1(parameter->getDefaultValue()), nullptr);
                 snapshot.addChild(toggle, -1, nullptr);
             }
             parameters.replaceState(snapshot);
@@ -346,7 +366,9 @@ private:
 #endif
         const auto blockTime = juce::Time::getMillisecondCounter();
         const auto millisecondsPerSample = 1000.0 / std::max(1.0, getSampleRate());
-        const bool sendOvertones = !bypassed && overtonesEnabled->load(std::memory_order_relaxed) > 0.5f;
+        const bool useMl = engine->load(std::memory_order_relaxed) < 0.5f;
+        const bool normalize = useMl && mlAutoLevel->load(std::memory_order_relaxed) > 0.5f;
+        const bool sendOvertones = !useMl && !bypassed && overtonesEnabled->load(std::memory_order_relaxed) > 0.5f;
         const auto sendMidi = [&](std::size_t voice, int pitch, bool on, int offset)
         {
             output.addEvent(on ? juce::MidiMessage::noteOn(midiOutputChannel, pitch, juce::uint8{100})
@@ -387,6 +409,14 @@ private:
             release(0);
             pendingOff = false;
         }
+        if (useMl != wasUsingMl || normalize != wasNormalizing)
+        {
+            release(0);
+            detector.reset();
+            mlDetector.reset();
+            wasUsingMl = useMl;
+            wasNormalizing = normalize;
+        }
         if (held[1] >= 0 && overtoneSent != sendOvertones)
         {
             sendMidi(1, held[1], sendOvertones, 0);
@@ -395,6 +425,28 @@ private:
 
         if (!bypassed && audio.getNumChannels() > 0)
         {
+            const auto* left = audio.getReadPointer(0);
+            const auto* right = audio.getNumChannels() > 1 ? audio.getReadPointer(1) : left;
+            if (useMl)
+            {
+                const auto gain = juce::Decibels::decibelsToGain(mlGain->load(std::memory_order_relaxed));
+                mlDetector.setControls(mlAttack->load(std::memory_order_relaxed) / 100.0f, normalize);
+                for (int i = 0; i < samples; ++i)
+                {
+                    const auto events = mlDetector.push(0.5f * gain * (left[i] + right[i]));
+                    for (std::size_t edge = 0; edge < events.count; ++edge)
+                    {
+                        const auto event = events.values[edge];
+                        // Slots 0 and 2 carry independent MIDI voices.
+                        const auto voice = static_cast<std::size_t>(event.voice * 2);
+                        send(voice, event.pitch, event.on, i);
+                        held[voice] = event.on ? event.pitch : -1;
+                    }
+                }
+                midi.swapWith(output);
+                return;
+            }
+
             updateDetectorControls();
             const bool learning = profileLearning->load(std::memory_order_relaxed) > 0.5f;
             detector.setProfileLearning(learning);
@@ -406,8 +458,6 @@ private:
                     detectorProfileRevision = profileRevision;
                 }
             }
-            const auto* left = audio.getReadPointer(0);
-            const auto* right = audio.getNumChannels() > 1 ? audio.getReadPointer(1) : left;
             for (int i = 0; i < samples; ++i)
             {
                 const auto change = detector.push(0.5f * (left[i] + right[i]));
@@ -456,7 +506,13 @@ private:
     const std::atomic<float>* hintsEnabled = parameters.getRawParameterValue(hintsId);
     const std::atomic<float>* profileLearning = parameters.getRawParameterValue(learnProfileId);
     const std::atomic<float>* overtonesEnabled = parameters.getRawParameterValue(sendOvertonesId);
+    const std::atomic<float>* engine = parameters.getRawParameterValue(engineId);
+    const std::atomic<float>* mlGain = parameters.getRawParameterValue(mlGainId);
+    const std::atomic<float>* mlAttack = parameters.getRawParameterValue(mlAttackId);
+    const std::atomic<float>* mlAutoLevel = parameters.getRawParameterValue(mlAutoLevelId);
     bool overtoneSent = false;
+    bool wasUsingMl = true;
+    bool wasNormalizing = false;
     juce::SpinLock profileLock;
     InstrumentProfile sharedProfile;
     std::uint64_t profileRevision = 0, detectorProfileRevision = 0;
@@ -464,6 +520,7 @@ private:
     DetectedNotes detectedNotes;
     SignalCapture signalCapture;
     realtime_midi::PitchDetector detector;
+    realtime_midi::MlPitchDetector mlDetector;
     std::array<int, 3> held{-1, -1, -1};
     bool pendingOff = false;
     juce::MidiBuffer firstOutput, nextOutput;
